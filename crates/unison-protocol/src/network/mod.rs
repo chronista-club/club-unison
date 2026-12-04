@@ -75,7 +75,11 @@ pub use webtransport::WebTransportServer;
 /// 依存すると、下流バイナリの別依存が `rustls/aws-lc-rs` を有効化して `ring` と両方立った際に
 /// `CryptoProvider::install_default()` 未実行で実行時 panic する。
 /// Unison 自身が使う provider をこの 1 箇所で明示注入することで feature 混在時の panic を防ぎ、
-/// 将来の backend 切替点もここに集約する。
+/// 将来の backend 切替点（Phase 2: `aws-lc-rs` / `X25519MLKEM768`）もここに集約する。
+///
+/// Note: `rustls 0.23.47+` は PQC KEX 非対応を理由に `ring::default_provider` を deprecated
+/// 扱いとしているが、Phase 1 は意図的に C 依存なしの `ring` を維持するためここで許可する。
+#[allow(deprecated)]
 pub(crate) fn default_crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
     use std::sync::{Arc, OnceLock};
     static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();

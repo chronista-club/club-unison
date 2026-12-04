@@ -44,10 +44,6 @@ async fn spawn_server() -> String {
 /// 指定 ALPN で client を作り server へ接続を試みる (handshake まで)。
 /// 空 ALPN = handshake 失敗 (旧 client 相当)、`["unison"]` = 成功。
 async fn try_connect(addr: &str, alpn: &[&str]) -> Result<(), String> {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
-
     let mut rustls_cfg: RustlsClientConfig = (*TrustAnchors::SkipVerification
         .build_client_config()
         .unwrap())
