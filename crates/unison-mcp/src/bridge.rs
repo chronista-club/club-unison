@@ -19,8 +19,8 @@ use std::time::Duration;
 use anyhow::Result;
 
 use unison::ProtocolClient;
-use unison::network::DynamicProtocol;
 use unison::network::quic::QuicClient;
+use unison::network::{DynamicProtocol, TrustAnchors};
 
 use crate::config::{BridgeConfig, TrustMode};
 
@@ -33,6 +33,8 @@ pub const DEFAULT_ELICITATION_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct UnisonBridge {
     config: BridgeConfig,
+    /// `config.ca_cert` が指定された場合に起動時ロードしたカスタム CA `TrustAnchors`。
+    custom_ca: Option<TrustAnchors>,
     /// endpoint 未設定時の問い返し (MCP elicitation) を待つ上限。
     elicitation_timeout: Duration,
     /// 現在 active な discovery 結果。 起動時に config.endpoint から fetch し、
@@ -52,11 +54,26 @@ pub struct DiscoveredProtocol {
 impl UnisonBridge {
     /// 非同期 constructor。 config.endpoint があれば eagerly connect + fetch、
     /// 失敗時は warn log で continue (= static tools のみで動作)。
+    ///
+    /// ただし `config` 自体の不整合（`trust` と `ca_cert` の同時指定や、存在しない / 壊れた
+    /// `ca_cert` PEM パス）は設定ミスとして即 `Err` を返す。
     pub async fn new(config: BridgeConfig) -> Result<Self> {
+        config.validate()?;
+        let custom_ca = match config.ca_cert.as_deref() {
+            Some(path) => Some(TrustAnchors::from_pem_file(path)?),
+            None => None,
+        };
+
         let discovered = match config.endpoint.clone() {
             Some(endpoint) => {
-                let trust = config.trust.unwrap_or_else(|| default_trust_for(&endpoint));
-                match try_discover(&endpoint, trust).await {
+                let anchors = match &custom_ca {
+                    Some(ca) => ca.clone(),
+                    None => config
+                        .trust
+                        .unwrap_or_else(|| default_trust_for(&endpoint))
+                        .to_anchors(),
+                };
+                match try_discover(&endpoint, anchors).await {
                     Ok(proto) => {
                         let channel_count = proto.registry().channels().count();
                         tracing::info!(
@@ -89,6 +106,7 @@ impl UnisonBridge {
         };
         Ok(Self {
             config,
+            custom_ca,
             elicitation_timeout: DEFAULT_ELICITATION_TIMEOUT,
             discovered: RwLock::new(discovered.map(Arc::new)),
         })
@@ -130,17 +148,97 @@ impl UnisonBridge {
         arg.or(self.config.endpoint.as_deref())
     }
 
-    /// trust を解決する。 優先順位: tool arg > config > endpoint 由来の default。
+    /// 指定された `endpoint` が `config.endpoint`（default endpoint）と同一ターゲットを表すか判定する。
     ///
-    /// 明示指定が無い場合、 endpoint が loopback なら [`TrustMode::Skip`]
-    /// (= dev self-signed server 向け)、 それ以外 (= remote) なら
-    /// [`TrustMode::System`] を default にする。 これにより remote への
-    /// 「無言の証明書検証スキップ」を防ぐ (= secure-by-default)。 connect() 側の
-    /// 「Skip は loopback 限定」 gate と同じ哲学。
-    pub fn resolve_trust(&self, arg: Option<TrustMode>, endpoint: &str) -> TrustMode {
-        arg.or(self.config.trust)
-            .unwrap_or_else(|| default_trust_for(endpoint))
+    /// スキーム有無（`quic://[::1]:7878` vs `[::1]:7878`）、IPv6 表記差（`[0:0:0:0:0:0:0:1]:7878` /
+    /// ポート単独 `7878`）、DNS 大文字小文字・末尾ドット、既定ポート `:8080` 省略を正規化して比較する。
+    pub fn is_default_endpoint(&self, endpoint: &str) -> bool {
+        match self.config.endpoint.as_deref() {
+            Some(default_ep) => {
+                canonical_endpoint_key(default_ep) == canonical_endpoint_key(endpoint)
+            }
+            None => false,
+        }
     }
+
+    /// 実際の接続に使う `(TrustAnchors, ラベル)` を解決する。
+    ///
+    /// - `config.ca_cert` が設定されている場合、ブリッジ全体がその内部 Mesh CA にピン留めされるため、
+    ///   どの endpoint に対しても tool 引数 `trust`（`"skip"` / `"system"`）による上書き・降格を一律拒否する
+    ///   （URL 表記揺れや DNS 別名によるバイパスを構造的に排除）。
+    /// - `config.ca_cert` 未設定時は、優先順位: tool arg の明示 `trust` > config の `trust` >
+    ///   endpoint 由来の default（loopback なら `"skip"`、それ以外なら `"system"`）。
+    pub fn resolve_trust_anchors(
+        &self,
+        arg: Option<TrustMode>,
+        endpoint: &str,
+    ) -> std::result::Result<(TrustAnchors, &'static str), String> {
+        if let Some(ref ca) = self.custom_ca {
+            if let Some(mode) = arg {
+                return Err(format!(
+                    "cannot override configured `ca_cert` trust with trust=\"{}\" \
+                     (this MCP bridge is pinned to `ca_cert`)",
+                    mode.as_str()
+                ));
+            }
+            return Ok((ca.clone(), "custom"));
+        }
+
+        let mode = arg
+            .or(self.config.trust)
+            .unwrap_or_else(|| default_trust_for(endpoint));
+        Ok((mode.to_anchors(), mode.as_str()))
+    }
+}
+
+/// `unison::network::addr` の解決規則に合わせて endpoint 文字列を比較用キーへ正規化する。
+fn canonical_endpoint_key(endpoint: &str) -> String {
+    const DEFAULT_PORT: u16 = 8080;
+    let trimmed = endpoint.trim();
+    let addr = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .or_else(|| trimmed.strip_prefix("quic://"))
+        .unwrap_or(trimmed);
+
+    if let Ok(sa) = addr.parse::<std::net::SocketAddr>() {
+        return sa.to_string();
+    }
+    if let Ok(port) = addr.parse::<u16>() {
+        return format!("[::1]:{port}");
+    }
+    if addr.contains(':')
+        && !addr.contains('[')
+        && !addr.contains('.')
+        && let Ok(v6) = addr.parse::<std::net::Ipv6Addr>()
+    {
+        return std::net::SocketAddr::from((v6, DEFAULT_PORT)).to_string();
+    }
+    if let Some(rest) = addr.strip_prefix('[')
+        && let Some(end) = rest.find(']')
+        && let Ok(v6) = rest[..end].parse::<std::net::Ipv6Addr>()
+    {
+        let after = &rest[end + 1..];
+        let port = match after.strip_prefix(':') {
+            None | Some("") => Ok(DEFAULT_PORT),
+            Some(p) => p.parse::<u16>(),
+        };
+        if let Ok(port) = port {
+            return std::net::SocketAddr::from((v6, port)).to_string();
+        }
+    }
+    if let Ok(v4) = addr.parse::<std::net::Ipv4Addr>() {
+        return std::net::SocketAddr::from((v4, DEFAULT_PORT)).to_string();
+    }
+    if let Some(colon) = addr.rfind(':')
+        && !addr[..colon].contains(':')
+        && let Ok(port) = addr[colon + 1..].parse::<u16>()
+    {
+        let host = addr[..colon].trim_end_matches('.').to_ascii_lowercase();
+        return format!("{host}:{port}");
+    }
+    let host = addr.trim_end_matches('.').to_ascii_lowercase();
+    format!("{host}:{DEFAULT_PORT}")
 }
 
 /// endpoint の host 部分が loopback (= `localhost` / `127.x` / `::1`) か判定する。
@@ -192,14 +290,12 @@ fn default_trust_for(endpoint: &str) -> TrustMode {
 /// 全体を 3 秒 timeout で wrap (= QUIC の `max_idle_timeout=60s` を待たず、
 /// bridge 起動時に discovery server が unreachable な場合の wall を圧縮)。
 /// startup-time discovery は best-effort、 失敗時は static escape hatch のみで継続。
-async fn try_discover(endpoint: &str, trust: TrustMode) -> Result<DynamicProtocol> {
+async fn try_discover(endpoint: &str, anchors: TrustAnchors) -> Result<DynamicProtocol> {
     use tokio::time::{Duration, timeout};
     const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 
     timeout(DISCOVERY_TIMEOUT, async {
-        let quic = QuicClient::builder()
-            .trust_anchors(trust.to_anchors())
-            .build()?;
+        let quic = QuicClient::builder().trust_anchors(anchors).build()?;
         let client = Arc::new(ProtocolClient::new(quic));
         client.connect(endpoint).await?;
         let proto = DynamicProtocol::fetch(client.clone()).await?;
@@ -225,6 +321,7 @@ mod tests {
         let bridge = UnisonBridge::new(BridgeConfig {
             endpoint: Some("quic://127.0.0.1:1".to_string()), // 高確率で open してない
             trust: Some(TrustMode::Skip),
+            ca_cert: None,
         })
         .await
         .unwrap();
@@ -243,7 +340,9 @@ mod tests {
             config: BridgeConfig {
                 endpoint: Some("default".to_string()),
                 trust: None,
+                ca_cert: None,
             },
+            custom_ca: None,
             discovered: RwLock::new(None),
         };
         assert_eq!(bridge.resolve_endpoint(Some("override")), Some("override"));
@@ -255,6 +354,7 @@ mod tests {
         let bridge = UnisonBridge {
             elicitation_timeout: DEFAULT_ELICITATION_TIMEOUT,
             config: BridgeConfig::default(),
+            custom_ca: None,
             discovered: RwLock::new(None),
         };
         assert_eq!(bridge.resolve_endpoint(None), None);
@@ -267,17 +367,25 @@ mod tests {
             config: BridgeConfig {
                 endpoint: None,
                 trust: Some(TrustMode::System),
+                ca_cert: None,
             },
+            custom_ca: None,
             discovered: RwLock::new(None),
         };
-        // arg / config の明示は endpoint に関係なく優先される
+        // ca_cert 未設定時は arg / config の明示が endpoint に関係なく優先される
         assert_eq!(
-            bridge.resolve_trust(Some(TrustMode::Skip), "quic://example.com:7878"),
-            TrustMode::Skip
+            bridge
+                .resolve_trust_anchors(Some(TrustMode::Skip), "quic://example.com:7878")
+                .unwrap()
+                .1,
+            "skip"
         );
         assert_eq!(
-            bridge.resolve_trust(None, "quic://example.com:7878"),
-            TrustMode::System
+            bridge
+                .resolve_trust_anchors(None, "quic://example.com:7878")
+                .unwrap()
+                .1,
+            "system"
         );
     }
 
@@ -286,21 +394,17 @@ mod tests {
         let bridge = UnisonBridge {
             elicitation_timeout: DEFAULT_ELICITATION_TIMEOUT,
             config: BridgeConfig::default(),
+            custom_ca: None,
             discovered: RwLock::new(None),
         };
         // 明示なし + loopback → Skip (dev ergonomics)
-        assert_eq!(
-            bridge.resolve_trust(None, "quic://[::1]:7878"),
-            TrustMode::Skip
-        );
-        assert_eq!(
-            bridge.resolve_trust(None, "quic://127.0.0.1:7878"),
-            TrustMode::Skip
-        );
-        assert_eq!(
-            bridge.resolve_trust(None, "quic://localhost:7878"),
-            TrustMode::Skip
-        );
+        for ep in [
+            "quic://[::1]:7878",
+            "quic://127.0.0.1:7878",
+            "quic://localhost:7878",
+        ] {
+            assert_eq!(bridge.resolve_trust_anchors(None, ep).unwrap().1, "skip");
+        }
     }
 
     #[test]
@@ -308,16 +412,138 @@ mod tests {
         let bridge = UnisonBridge {
             elicitation_timeout: DEFAULT_ELICITATION_TIMEOUT,
             config: BridgeConfig::default(),
+            custom_ca: None,
             discovered: RwLock::new(None),
         };
         // 明示なし + remote → System (secure-by-default、 silent skip を防ぐ)
-        assert_eq!(
-            bridge.resolve_trust(None, "quic://cp.fleetstage.cloud:7878"),
-            TrustMode::System
+        for ep in [
+            "quic://cp.fleetstage.cloud:7878",
+            "quic://[2001:db8::1]:7878",
+        ] {
+            assert_eq!(bridge.resolve_trust_anchors(None, ep).unwrap().1, "system");
+        }
+    }
+
+    #[tokio::test]
+    async fn bridge_rejects_invalid_ca_cert_and_conflicting_config_at_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_pem = dir.path().join("bad-der.pem");
+        // Base64 としては合法だが X.509 DER として不正な CERTIFICATE セクション
+        std::fs::write(
+            &bad_pem,
+            "-----BEGIN CERTIFICATE-----\naGVsbG8=\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+
+        let err = UnisonBridge::new(BridgeConfig {
+            endpoint: Some("quic://[::1]:1".to_string()),
+            trust: None,
+            ca_cert: Some(bad_pem.clone()),
+        })
+        .await;
+        assert!(
+            err.is_err(),
+            "corrupt DER in ca_cert must fail UnisonBridge::new immediately instead of warn-continuing"
         );
-        assert_eq!(
-            bridge.resolve_trust(None, "quic://[2001:db8::1]:7878"),
-            TrustMode::System
+
+        let conflict = UnisonBridge::new(BridgeConfig {
+            endpoint: None,
+            trust: Some(TrustMode::System),
+            ca_cert: Some(bad_pem),
+        })
+        .await;
+        assert!(
+            conflict.is_err(),
+            "setting both trust and ca_cert must fail UnisonBridge::new"
         );
+    }
+
+    #[tokio::test]
+    async fn custom_ca_prevents_downgrade_on_default_endpoint() {
+        use unison::network::MeshCa;
+
+        let ca = MeshCa::generate().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("ca.pem");
+        std::fs::write(&ca_path, ca.ca_cert_pem()).unwrap();
+
+        let bridge = UnisonBridge::new(BridgeConfig {
+            endpoint: Some("quic://[::1]:1".to_string()),
+            trust: None,
+            ca_cert: Some(ca_path),
+        })
+        .await
+        .unwrap();
+
+        // loopback の default endpoint でも ca_cert 設定時は "custom" が選ばれる
+        assert_eq!(
+            bridge
+                .resolve_trust_anchors(None, "quic://[::1]:1")
+                .unwrap()
+                .1,
+            "custom"
+        );
+        // ca_cert ピン留め時は default endpoint・スキーム省略表記・別 endpoint いずれに対しても
+        // trust="skip" / "system" による上書きを拒否する（表記差や別名によるバイパスを排除）
+        for ep in [
+            "quic://[::1]:1",
+            "[::1]:1",
+            "1",
+            "quic://other.internal:7878",
+        ] {
+            assert!(
+                bridge
+                    .resolve_trust_anchors(Some(TrustMode::Skip), ep)
+                    .is_err(),
+                "trust=skip must be rejected when ca_cert is configured (ep={ep})"
+            );
+            assert!(
+                bridge
+                    .resolve_trust_anchors(Some(TrustMode::System), ep)
+                    .is_err(),
+                "trust=system must be rejected when ca_cert is configured (ep={ep})"
+            );
+        }
+        // trust 引数無しでの別 Mesh サーバー接続は同じ custom CA で検証される
+        assert_eq!(
+            bridge
+                .resolve_trust_anchors(None, "quic://other.internal:7878")
+                .unwrap()
+                .1,
+            "custom"
+        );
+    }
+
+    #[test]
+    fn is_default_endpoint_normalizes_equivalent_forms() {
+        let bridge = UnisonBridge {
+            elicitation_timeout: DEFAULT_ELICITATION_TIMEOUT,
+            config: BridgeConfig {
+                endpoint: Some("quic://[::1]:7878".to_string()),
+                trust: None,
+                ca_cert: None,
+            },
+            custom_ca: None,
+            discovered: RwLock::new(None),
+        };
+        assert!(bridge.is_default_endpoint("quic://[::1]:7878"));
+        assert!(bridge.is_default_endpoint("[::1]:7878"));
+        assert!(bridge.is_default_endpoint("https://[0:0:0:0:0:0:0:1]:7878"));
+        assert!(bridge.is_default_endpoint("7878"));
+        assert!(!bridge.is_default_endpoint("[::1]:7879"));
+
+        let dns_bridge = UnisonBridge {
+            elicitation_timeout: DEFAULT_ELICITATION_TIMEOUT,
+            config: BridgeConfig {
+                endpoint: Some("quic://cp.internal:8080".to_string()),
+                trust: None,
+                ca_cert: None,
+            },
+            custom_ca: None,
+            discovered: RwLock::new(None),
+        };
+        assert!(dns_bridge.is_default_endpoint("CP.INTERNAL."));
+        assert!(dns_bridge.is_default_endpoint("cp.internal:8080"));
+        assert!(!dns_bridge.is_default_endpoint("cp.internal:7878"));
     }
 }

@@ -27,13 +27,17 @@ pub struct SniffArgs {
     #[arg(long, value_enum, default_value = "skip")]
     pub trust: TrustMode,
 
+    /// カスタム CA 証明書 / バンドル PEM ファイル (内部 Mesh CA 用、`--trust` と排他)
+    #[arg(long, conflicts_with = "trust")]
+    pub ca_cert: Option<std::path::PathBuf>,
+
     /// この件数を観測したら終了 (0 = 無制限、Ctrl-C で停止)
     #[arg(short = 'n', long, default_value_t = 0)]
     pub limit: u64,
 }
 
 pub async fn run(args: SniffArgs) -> Result<()> {
-    let client = crate::connect(&args.url, args.trust).await?;
+    let client = crate::connect(&args.url, args.trust, args.ca_cert.as_deref()).await?;
     eprintln!(
         "connected to {} — opening channel '{}'",
         args.url, args.channel

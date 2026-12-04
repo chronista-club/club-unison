@@ -46,3 +46,4 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 # 答えない MCP client をテストの中で立てる (test_small_elicitation.rs)。
 rmcp = { workspace = true, features = ["client"] }
+tempfile.workspace = true

@@ -166,3 +166,93 @@ async fn rejected_when_san_mismatches() -> Result<()> {
     let _ = shutdown.send(());
     Ok(())
 }
+
+// ─────────────────────────────────────────────────
+// CA rotation: [old P-256 CA, new P-384 CA] バンドルを持つ client が新旧両方の
+// MeshCa サーバーと実 QUIC handshake + round-trip でき、無関係な CA は拒否する
+// (memory: mem_1ChgVJLj7DqcqS7SD8W3Rg)
+// ─────────────────────────────────────────────────
+
+#[tokio::test]
+#[ignore = "Medium: 実 QUIC runtime が要る"]
+async fn dual_root_ca_rotation_connects_to_both_p256_and_p384_servers() -> Result<()> {
+    use unison::network::{MeshCa, MeshKeyAlgorithm, TrustAnchors};
+
+    init_tracing();
+
+    let old_p256_ca = MeshCa::generate_with_algorithm(MeshKeyAlgorithm::EcdsaP256)?;
+    let new_p384_ca = MeshCa::generate_with_algorithm(MeshKeyAlgorithm::EcdsaP384)?;
+    let rogue_ca = MeshCa::generate()?;
+
+    let (shutdown_old, addr_old) =
+        spawn_mesh_server(old_p256_ca.issue(["::1".to_string()])?, "[::1]:0").await?;
+    let (shutdown_new, addr_new) =
+        spawn_mesh_server(new_p384_ca.issue(["::1".to_string()])?, "[::1]:0").await?;
+    let (shutdown_rogue, addr_rogue) =
+        spawn_mesh_server(rogue_ca.issue(["::1".to_string()])?, "[::1]:0").await?;
+
+    let bundle_pem = format!(
+        "{}\n{}",
+        old_p256_ca.ca_cert_pem(),
+        new_p384_ca.ca_cert_pem()
+    );
+    let bundle_anchors = TrustAnchors::from_pem_slice(bundle_pem.as_bytes())?;
+
+    // 1) 旧 P-256 CA サーバーへ接続・往復成功
+    {
+        let quic = QuicClient::builder()
+            .trust_anchors(bundle_anchors.clone())
+            .build()?;
+        let client = ProtocolClient::new(quic);
+        client.connect(&addr_old).await?;
+        let ch = client.open_channel("ping-pong").await?;
+        let resp: Value = timeout(
+            Duration::from_secs(5),
+            ch.request("ping", &json!({ "message": "old-p256" })),
+        )
+        .await??;
+        assert_eq!(
+            resp.get("message").and_then(|v| v.as_str()),
+            Some("Pong: old-p256")
+        );
+        client.disconnect().await?;
+    }
+
+    // 2) 新 P-384 CA サーバーへ同じ bundle client 設定で接続・往復成功
+    {
+        let quic = QuicClient::builder()
+            .trust_anchors(bundle_anchors.clone())
+            .build()?;
+        let client = ProtocolClient::new(quic);
+        client.connect(&addr_new).await?;
+        let ch = client.open_channel("ping-pong").await?;
+        let resp: Value = timeout(
+            Duration::from_secs(5),
+            ch.request("ping", &json!({ "message": "new-p384" })),
+        )
+        .await??;
+        assert_eq!(
+            resp.get("message").and_then(|v| v.as_str()),
+            Some("Pong: new-p384")
+        );
+        client.disconnect().await?;
+    }
+
+    // 3) バンドルに含まれない第3の CA サーバーは拒否される
+    {
+        let quic = QuicClient::builder()
+            .trust_anchors(bundle_anchors)
+            .build()?;
+        let client = ProtocolClient::new(quic);
+        let result = timeout(Duration::from_secs(5), client.connect(&addr_rogue)).await;
+        assert!(
+            matches!(result, Ok(Err(_)) | Err(_)),
+            "rogue CA server must be rejected even during dual-root rotation"
+        );
+    }
+
+    let _ = shutdown_old.send(());
+    let _ = shutdown_new.send(());
+    let _ = shutdown_rogue.send(());
+    Ok(())
+}

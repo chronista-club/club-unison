@@ -58,7 +58,7 @@ pub use discovery::{
     SCHEMA_UPDATED_EVENT, SchemaUpdatedEvent,
 };
 pub use dynamic::{DynamicChannel, DynamicError, DynamicProtocol};
-pub use mesh::{InternalMeshKeypair, MeshCa};
+pub use mesh::{InternalMeshKeypair, MeshCa, MeshKeyAlgorithm};
 pub use protocol_cache::ProtocolCache;
 pub use quic::{QuicClient, QuicServer};
 pub use schema_registry::{RegistryError, SchemaRegistry, ValidationError};
@@ -68,6 +68,19 @@ pub use server::{
 pub use stream::{TypedFrame, UnisonStream};
 pub use trust::TrustAnchors;
 pub use webtransport::WebTransportServer;
+
+/// Unison 内部で統一して使う `rustls::crypto::CryptoProvider`。
+///
+/// `ClientConfig::builder()` / `ServerConfig::builder()` のプロセス既定 provider 暗黙解決に
+/// 依存すると、下流バイナリの別依存が `rustls/aws-lc-rs` を有効化して `ring` と両方立った際に
+/// `CryptoProvider::install_default()` 未実行で実行時 panic する。
+/// Unison 自身が使う provider をこの 1 箇所で明示注入することで feature 混在時の panic を防ぎ、
+/// 将来の backend 切替点もここに集約する。
+pub(crate) fn default_crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    use std::sync::{Arc, OnceLock};
+    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+    Arc::clone(PROVIDER.get_or_init(|| Arc::new(rustls::crypto::ring::default_provider())))
+}
 
 /// グローバルなリクエストID生成（モジュール間で一意）
 pub(crate) fn generate_request_id() -> u64 {

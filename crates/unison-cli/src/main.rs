@@ -93,22 +93,150 @@ impl TrustMode {
     }
 }
 
-/// `--trust` から未接続の client を組み立てる (= ping / call / sniff 共通)。
+/// `--trust` / `--ca-cert` から `TrustAnchors` を解決する (= ping / call / sniff 共通)。
+pub fn resolve_trust_anchors(
+    trust: TrustMode,
+    ca_cert: Option<&std::path::Path>,
+) -> anyhow::Result<unison::network::TrustAnchors> {
+    match ca_cert {
+        Some(path) => unison::network::TrustAnchors::from_pem_file(path),
+        None => Ok(trust.to_anchors()),
+    }
+}
+
+/// `TrustAnchors` から未接続の client を組み立てる (= ping / call / sniff 共通)。
 ///
 /// ping は connect の所要時間を測るため、 接続は呼び出し側で行う。
-pub fn build_client(trust: TrustMode) -> anyhow::Result<ProtocolClient> {
+pub fn build_client_with_anchors(
+    anchors: unison::network::TrustAnchors,
+) -> anyhow::Result<ProtocolClient> {
     use anyhow::Context;
     let quic = QuicClient::builder()
-        .trust_anchors(trust.to_anchors())
+        .trust_anchors(anchors)
         .build()
         .context("QUIC client init failed")?;
     Ok(ProtocolClient::new(quic))
 }
 
-/// `--url` / `--trust` から接続済みの client を作る (= call / sniff 共通)。
-pub async fn connect(url: &str, trust: TrustMode) -> anyhow::Result<ProtocolClient> {
+/// `--url` / `--trust` / `--ca-cert` から接続済みの client を作る (= call / sniff 共通)。
+pub async fn connect(
+    url: &str,
+    trust: TrustMode,
+    ca_cert: Option<&std::path::Path>,
+) -> anyhow::Result<ProtocolClient> {
     use anyhow::Context;
-    let client = build_client(trust)?;
+    let anchors = resolve_trust_anchors(trust, ca_cert)?;
+    let client = build_client_with_anchors(anchors)?;
     client.connect(url).await.context("connect failed")?;
     Ok(client)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use unison::network::{MeshCa, TrustAnchors};
+
+    #[test]
+    fn cli_accepts_ca_cert_and_rejects_conflict_with_explicit_trust() {
+        let parsed = Cli::try_parse_from([
+            "unison",
+            "ping",
+            "quic://[::1]:7878",
+            "--ca-cert",
+            "/tmp/ca-bundle.pem",
+        ])
+        .expect("--ca-cert alone must parse");
+        match parsed.command {
+            Command::Ping(args) => {
+                assert_eq!(args.ca_cert, Some(PathBuf::from("/tmp/ca-bundle.pem")));
+            }
+            _ => panic!("expected Ping subcommand"),
+        }
+
+        for sub in ["system", "skip"] {
+            let conflict_ping = Cli::try_parse_from([
+                "unison",
+                "ping",
+                "quic://[::1]:7878",
+                "--ca-cert",
+                "/tmp/ca-bundle.pem",
+                "--trust",
+                sub,
+            ]);
+            assert!(
+                conflict_ping.is_err(),
+                "ping: --ca-cert and explicit --trust {sub} must conflict"
+            );
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "unison",
+                "call",
+                "quic://[::1]:7878",
+                "--channel",
+                "c",
+                "--method",
+                "m",
+                "--ca-cert",
+                "/tmp/ca.pem",
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "unison",
+                "call",
+                "quic://[::1]:7878",
+                "--channel",
+                "c",
+                "--method",
+                "m",
+                "--ca-cert",
+                "/tmp/ca.pem",
+                "--trust",
+                "system",
+            ])
+            .is_err()
+        );
+
+        assert!(
+            Cli::try_parse_from([
+                "unison",
+                "sniff",
+                "quic://[::1]:7878",
+                "--channel",
+                "c",
+                "--ca-cert",
+                "/tmp/ca.pem",
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "unison",
+                "sniff",
+                "quic://[::1]:7878",
+                "--channel",
+                "c",
+                "--ca-cert",
+                "/tmp/ca.pem",
+                "--trust",
+                "skip",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn resolve_trust_anchors_uses_ca_cert_when_provided() {
+        let ca = MeshCa::generate().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ca.pem");
+        std::fs::write(&path, ca.ca_cert_pem()).unwrap();
+
+        let anchors = resolve_trust_anchors(TrustMode::Skip, Some(&path)).unwrap();
+        assert!(matches!(anchors, TrustAnchors::Custom(ref certs) if certs.len() == 1));
+    }
 }
