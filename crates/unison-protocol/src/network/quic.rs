@@ -499,9 +499,12 @@ impl QuicServer {
 
         // CertifiedKey holds both cert chain and signing key in a single Arc,
         // avoiding any clone_key() of the private key (zeroize-friendlier).
-        let mut rustls_server_config = RustlsServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(SingleCertResolver(certified_key)));
+        let mut rustls_server_config =
+            RustlsServerConfig::builder_with_provider(super::default_crypto_provider())
+                .with_safe_default_protocol_versions()
+                .context("failed to configure TLS protocol versions")?
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::new(SingleCertResolver(certified_key)));
 
         // QUIC は ALPN 必須 (RFC 9001 §8.1)。 client (trust.rs) と同一 label で
         // 合意する。 SSOT は `super::UNISON_ALPN`。

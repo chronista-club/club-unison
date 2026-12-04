@@ -35,10 +35,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use rustls::crypto::ring::sign::any_supported_type;
 use rustls::pki_types::pem::{self, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::CertifiedKey;
+
+use super::default_crypto_provider;
+use super::mesh::MeshKeyAlgorithm;
 
 /// Certificate acquisition strategy for a Unison server.
 #[derive(Clone)]
@@ -164,34 +166,43 @@ impl CertSource {
 /// anchor from the same material (e.g., [`InternalMeshKeypair`]).
 pub(super) fn generate_self_signed_with_der(
     sans: Vec<String>,
+    alg: MeshKeyAlgorithm,
 ) -> Result<(Arc<CertifiedKey>, CertificateDer<'static>)> {
-    let cert_key = rcgen::generate_simple_self_signed(sans)
-        .context("rcgen failed to generate self-signed certificate")?;
-    let cert_der_bytes = cert_key.cert.der().to_vec();
-    let key_der_bytes = cert_key.signing_key.serialize_der();
+    let params = rcgen::CertificateParams::new(sans)
+        .context("rcgen failed to build self-signed certificate params")?;
+    let signing_key = rcgen::KeyPair::generate_for(alg.rcgen_alg())
+        .context("rcgen failed to generate self-signed key pair")?;
+    let cert = params
+        .self_signed(&signing_key)
+        .context("rcgen failed to sign self-signed certificate")?;
+
+    let cert_der_bytes = cert.der().to_vec();
+    let key_der_bytes = signing_key.serialize_der();
 
     let cert_der = CertificateDer::from(cert_der_bytes);
     let certs = vec![cert_der.clone()];
     let private_key = PrivateKeyDer::try_from(key_der_bytes)
         .map_err(|e| anyhow::anyhow!("self-signed key parse: {}", e))?;
-    let signing_key = any_supported_type(&private_key)
+    let signing_key = default_crypto_provider()
+        .key_provider
+        .load_private_key(private_key)
         .map_err(|e| anyhow::anyhow!("rustls signing_key build: {}", e))?;
 
     Ok((Arc::new(CertifiedKey::new(certs, signing_key)), cert_der))
 }
 
 fn generate_self_signed(sans: Vec<String>) -> Result<Arc<CertifiedKey>> {
-    generate_self_signed_with_der(sans).map(|(key, _)| key)
+    generate_self_signed_with_der(sans, MeshKeyAlgorithm::default()).map(|(key, _)| key)
 }
 
 /// WebTransport `serverCertificateHashes` 互換の自己署名 cert を生成する。
 ///
 /// ブラウザ (および Node polyfill) は cert hash pinning の対象 cert に対し、
-/// **有効期間が 2 週間以内**・ECDSA 鍵であることを要求する (WebTransport spec
-/// の `serverCertificateHashes` 制約)。 rcgen の既定 cert は validity が
-/// 1975〜4096 年と超長期で pin 不可なので、 ここでは:
+/// **有効期間が 2 週間以内**・ECDSA `secp256r1` (P-256) 鍵であることを要求する
+/// (W3C WebTransport spec の `serverCertificateHashes` 必須サポート要件)。
+/// rcgen の既定 cert は validity が 1975〜4096 年と超長期で pin 不可なので、 ここでは:
 ///
-/// - 鍵: ECDSA P-256 (`rcgen::KeyPair::generate` の既定)
+/// - 鍵: ECDSA P-256 (`PKCS_ECDSA_P256_SHA256` を明示指定 — raw QUIC 側の P-384 既定化と分離)
 /// - validity: `now - 1h` 〜 `now + 13d` (= clock skew を見込んで前倒し、
 ///   spec の 14 日上限内)
 ///
@@ -209,7 +220,8 @@ pub(super) fn generate_webtransport_self_signed(
     params.not_before = now - Duration::hours(1);
     params.not_after = now + Duration::days(13);
 
-    let signing_key = rcgen::KeyPair::generate().context("rcgen 鍵ペアの生成に失敗")?;
+    let signing_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        .context("rcgen 鍵ペアの生成に失敗")?;
     let cert = params
         .self_signed(&signing_key)
         .context("rcgen self-signed cert の署名に失敗")?;
@@ -250,7 +262,9 @@ fn load_from_files(
     let certs = certs_from_pem(&cert_pem, cert_path)?;
     let private_key = private_key_from_pem(&key_pem_bytes, key_path)?;
 
-    let signing_key = any_supported_type(&private_key)
+    let signing_key = default_crypto_provider()
+        .key_provider
+        .load_private_key(private_key)
         .map_err(|e| anyhow::anyhow!("rustls signing_key build: {}", e))?;
 
     Ok(Arc::new(CertifiedKey::new(certs, signing_key)))
@@ -353,6 +367,32 @@ mod tests {
         assert!(
             format!("{err:#}").contains("failed to parse cert PEM"),
             "{err:#}"
+        );
+    }
+
+    #[test]
+    fn dev_localhost_uses_p384_for_quic_and_p256_for_webtransport() {
+        // secp256r1 (1.2.840.10045.3.1.7) / secp384r1 (1.3.132.0.34)
+        const DER_OID_SECP256R1: &[u8] =
+            &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+        const DER_OID_SECP384R1: &[u8] = &[0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22];
+
+        let src = CertSource::dev_localhost();
+        let (wt_certs, _) = src.resolve_der().unwrap();
+        assert!(
+            wt_certs[0]
+                .windows(DER_OID_SECP256R1.len())
+                .any(|w| w == DER_OID_SECP256R1),
+            "WebTransport self-signed cert must retain ECDSA P-256 for serverCertificateHashes"
+        );
+
+        let quic_ck = src.resolve().unwrap();
+        assert!(
+            quic_ck.cert[0]
+                .as_ref()
+                .windows(DER_OID_SECP384R1.len())
+                .any(|w| w == DER_OID_SECP384R1),
+            "raw QUIC self-signed cert must default to ECDSA P-384"
         );
     }
 }

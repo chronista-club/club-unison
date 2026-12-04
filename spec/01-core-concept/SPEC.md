@@ -402,14 +402,14 @@ library は trust model を選ばない。 server の証明書は `CertSource`�
 
 | server: `CertSource` | 用途 |
 |----------------------|------|
-| `SelfSigned { subject_alt_names }` | 起動時に rcgen で自己署名証明書を生成する。 `CertSource::dev_localhost()` (localhost / 127.0.0.1 / ::1、 **dev 専用**) と `CertSource::internal_mesh(sans)` はこの形を返す |
-| `Provided { certified_key }` | メモリ上の証明書チェーンと鍵。 内部 mesh の私設 CA (`MeshCa::issue`) もこの形を返す |
+| `SelfSigned { subject_alt_names }` | 起動時に rcgen で自己署名証明書（raw QUIC 既定 ECDSA P-384、WebTransport `serverCertificateHashes` 用のみ W3C 要件に従い P-256）を生成する。 `CertSource::dev_localhost()` (localhost / 127.0.0.1 / ::1、 **dev 専用**) と `CertSource::internal_mesh(sans)` はこの形を返す |
+| `Provided { certified_key }` | メモリ上の証明書チェーンと鍵。 内部 mesh の私設 CA (`MeshCa::issue`、既定 ECDSA P-384、`MeshKeyAlgorithm::EcdsaP256` も明示選択可) もこの形を返す |
 | `FromFile { cert_path, key_path }` | PEM ファイルから読む (k8s secret、 cert-manager 等) |
 
 | client: `TrustAnchors` | 用途 |
 |------------------------|------|
 | `System` | 公開 CA (webpki-roots の Mozilla bundle) を信頼する |
-| `Custom(certs)` | 指定した証明書だけを信頼する。 内部 mesh 用 (`InternalMeshKeypair::generate` / `MeshCa::trust_anchors`) |
+| `Custom(certs)` | 指定した証明書だけを信頼する。 内部 mesh 用 (`InternalMeshKeypair::generate` / `MeshCa::trust_anchors` / `TrustAnchors::from_pem_slice` / `TrustAnchors::from_pem_file`。CA ローテーション時は `[old_ca, new_ca]` 連結 PEM バンドルを渡す) |
 | `SkipVerification` | **dev 専用**。 server 証明書を検証しない。 接続先は loopback に限られ、 それ以外は接続前に error |
 
 ### 8.3 現在の制約

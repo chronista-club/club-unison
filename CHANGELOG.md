@@ -6,6 +6,20 @@
 このプロジェクトは [セマンティックバージョニング](https://semver.org/lang/ja/) に準拠しています。
 ## [Unreleased]
 
+### Added
+
+- `MeshKeyAlgorithm`（`EcdsaP256` / `EcdsaP384`）および `MeshCa::generate_with_algorithm` / `MeshCa::issue_with_algorithm` / `MeshCa::ca_cert_pem` / `InternalMeshKeypair::generate_with_algorithm` を追加。
+- デュアルルート CA ローテーション（`old_ca.pem + new_ca.pem` 連結バンドル）向けに `TrustAnchors::from_pem_slice` / `TrustAnchors::from_pem_file` を追加。
+- `unison-cli`（`ping` / `call` / `sniff`）に `--ca-cert <PEM>`、`unison-mcp` の `BridgeConfig` に `"ca_cert"` を追加（内部 Mesh CA サーバーへの検証付き接続に対応）。
+
+### Changed
+
+- `MeshCa::generate` / `MeshCa::issue` / `InternalMeshKeypair::generate` / raw QUIC 自己署名証明書の既定鍵種を ECDSA P-256 から **ECDSA P-384（`secp384r1` + SHA-384）** へ引き上げ（既存の P-256 CA PEM の `MeshCa::from_pem` 読込および検証互換は維持。WebTransport `serverCertificateHashes` 用自己署名証明書のみ W3C 要件に従い P-256 を維持）。
+
+### Fixed
+
+- `rustls::ClientConfig` / `ServerConfig` / 秘密鍵ロードの `CryptoProvider` を内部で明示注入に統一し、下流バイナリで `rustls/aws-lc-rs` feature が同時有効化された際の暗黙 provider 解決 panic を防止。
+
 ## [2.4.1] - 2026-11-24 — README の State Sync (unison::sync) 紹介追加と crates.io / GitHub リンク修正
 
 > crates.io 上の README 表示にも `State Sync (unison::sync)` セクションと修正済み絶対 URL リンクを反映するドキュメント・メタデータ更新パッチ。Rust API・wire format の変更なし。

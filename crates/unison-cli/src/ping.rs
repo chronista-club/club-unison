@@ -3,10 +3,12 @@
 //! QUIC connect = Identity Handshake まで含むため、connect() の所要時間が
 //! 概ね handshake round-trip に相当する。複数回計測して min/avg/max を出す。
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::Args;
+use unison::network::TrustAnchors;
 
 use crate::TrustMode;
 
@@ -19,18 +21,26 @@ pub struct PingArgs {
     #[arg(long, value_enum, default_value = "skip")]
     pub trust: TrustMode,
 
+    /// カスタム CA 証明書 / バンドル PEM ファイル (内部 Mesh CA 用、`--trust` と排他)
+    #[arg(long, conflicts_with = "trust")]
+    pub ca_cert: Option<PathBuf>,
+
     /// 計測回数
     #[arg(short, long, default_value_t = 4)]
     pub count: u32,
 }
 
 pub async fn run(args: PingArgs) -> Result<()> {
-    println!("PING {} (trust={:?})", args.url, args.trust);
+    let anchors = crate::resolve_trust_anchors(args.trust, args.ca_cert.as_deref())?;
+    match &args.ca_cert {
+        Some(path) => println!("PING {} (ca_cert={})", args.url, path.display()),
+        None => println!("PING {} (trust={:?})", args.url, args.trust),
+    }
 
     let mut samples: Vec<Duration> = Vec::with_capacity(args.count as usize);
     let mut identity_shown = false;
     for seq in 1..=args.count {
-        match probe_once(&args).await {
+        match probe_once(&args.url, anchors.clone()).await {
             Ok((rtt, identity)) => {
                 if !identity_shown {
                     match &identity {
@@ -77,11 +87,11 @@ pub async fn run(args: PingArgs) -> Result<()> {
 }
 
 /// 1 回 connect して RTT と server identity を返す。
-async fn probe_once(args: &PingArgs) -> Result<(Duration, Option<String>)> {
-    let client = crate::build_client(args.trust)?;
+async fn probe_once(url: &str, anchors: TrustAnchors) -> Result<(Duration, Option<String>)> {
+    let client = crate::build_client_with_anchors(anchors)?;
 
     let start = Instant::now();
-    client.connect(&args.url).await.context("connect failed")?;
+    client.connect(url).await.context("connect failed")?;
     let rtt = start.elapsed();
 
     // Identity Handshake で受信済みの server identity (= 接続先の確認用)
