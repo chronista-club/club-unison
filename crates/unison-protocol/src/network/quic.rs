@@ -495,18 +495,7 @@ impl QuicServer {
     pub async fn configure_server_with(
         cert_source: super::cert::CertSource,
     ) -> Result<ServerConfig> {
-        let certified_key = cert_source.resolve()?;
-
-        // CertifiedKey holds both cert chain and signing key in a single Arc,
-        // avoiding any clone_key() of the private key (zeroize-friendlier).
-        let mut rustls_server_config = RustlsServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(SingleCertResolver(certified_key)));
-
-        // QUIC は ALPN 必須 (RFC 9001 §8.1)。 client (trust.rs) と同一 label で
-        // 合意する。 SSOT は `super::UNISON_ALPN`。
-        rustls_server_config.alpn_protocols = vec![super::UNISON_ALPN.to_vec()];
-
+        let rustls_server_config = Self::build_tls_config(cert_source)?;
         let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(rustls_server_config)?;
         let mut server_config = ServerConfig::with_crypto(Arc::new(crypto));
 
@@ -524,6 +513,26 @@ impl QuicServer {
         server_config.transport_config(Arc::new(transport_config));
 
         Ok(server_config)
+    }
+
+    pub(super) fn build_tls_config(
+        cert_source: super::cert::CertSource,
+    ) -> Result<RustlsServerConfig> {
+        let certified_key = cert_source.resolve()?;
+
+        // CertifiedKey holds both cert chain and signing key in a single Arc,
+        // avoiding any clone_key() of the private key (zeroize-friendlier).
+        let mut rustls_server_config =
+            RustlsServerConfig::builder_with_provider(super::default_crypto_provider())
+                .with_safe_default_protocol_versions()
+                .context("failed to configure TLS protocol versions")?
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::new(SingleCertResolver(certified_key)));
+
+        // QUIC は ALPN 必須 (RFC 9001 §8.1)。 client (trust.rs) と同一 label で
+        // 合意する。 SSOT は `super::UNISON_ALPN`。
+        rustls_server_config.alpn_protocols = vec![super::UNISON_ALPN.to_vec()];
+        Ok(rustls_server_config)
     }
 
     pub async fn bind(&mut self, addr: &str) -> Result<()> {
@@ -756,4 +765,36 @@ mod tests {
     // ─────────────────────────────────────────
     // resolve_socket_addr — IPv4 / IPv6 / DNS hostname tests
     // ─────────────────────────────────────────
+
+    #[test]
+    fn server_tls_config_uses_active_crypto_provider_kx_preference() {
+        let tls = QuicServer::build_tls_config(crate::network::CertSource::dev_localhost())
+            .expect("build_tls_config");
+        let groups: Vec<rustls::NamedGroup> = tls
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|g| g.name())
+            .collect();
+
+        #[cfg(feature = "aws-lc-rs")]
+        assert_eq!(
+            groups.first().copied(),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+
+        #[cfg(not(feature = "aws-lc-rs"))]
+        {
+            assert!(!groups.contains(&rustls::NamedGroup::X25519MLKEM768));
+            assert!(matches!(
+                groups.first().copied(),
+                Some(rustls::NamedGroup::X25519 | rustls::NamedGroup::secp384r1)
+            ));
+        }
+
+        assert_eq!(
+            tls.alpn_protocols,
+            vec![crate::network::UNISON_ALPN.to_vec()]
+        );
+    }
 }

@@ -180,6 +180,7 @@ async fn start_mcp_with_endpoint(endpoint: &str) -> Result<UnisonMcp> {
     let config = BridgeConfig {
         endpoint: Some(format!("quic://{endpoint}")),
         trust: Some(TrustMode::Skip),
+        ca_cert: None,
     };
     let bridge = UnisonBridge::new(config).await?;
     Ok(UnisonMcp::new(bridge))
@@ -535,6 +536,100 @@ async fn test_e2e_discover_same_hash_refreshes_without_tool_change() -> Result<(
         sc.get("reply").and_then(Value::as_str),
         Some("Pong: still alive")
     );
+
+    handle.shutdown().await?;
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Test 8: BridgeConfig.ca_cert (MeshCa PEM) で P-384 MeshCa サーバーへ
+// 検証付き接続 + discovery + unison_ping が通る
+// ─────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+#[ignore = "Medium: 実 QUIC runtime が要る"]
+async fn test_e2e_ca_cert_config_verifies_mesh_ca_server() -> Result<()> {
+    use unison::network::MeshCa;
+
+    init_tracing();
+    let ca = MeshCa::generate()?;
+    let server = Arc::new(ProtocolServer::with_identity(
+        "test-mesh-mcp",
+        "0.42.0",
+        "test",
+    ));
+    server.enable_discovery(TEST_KDL).await?;
+    let handle = Arc::clone(&server)
+        .listener("[::1]:0")
+        .cert(ca.issue(["::1".to_string()])?)
+        .spawn()
+        .await?;
+    let addr = handle.local_addr();
+    let endpoint = format!("quic://{addr}");
+
+    let dir = tempfile::tempdir()?;
+    let ca_path = dir.path().join("ca.pem");
+    std::fs::write(&ca_path, ca.ca_cert_pem())?;
+
+    let bridge = UnisonBridge::new(BridgeConfig {
+        endpoint: Some(endpoint),
+        trust: None,
+        ca_cert: Some(ca_path),
+    })
+    .await?;
+    assert!(
+        bridge.discovered().is_some(),
+        "startup discovery must succeed with MeshCa ca_cert"
+    );
+
+    let mcp = UnisonMcp::new(bridge);
+    let ping = timeout(
+        Duration::from_secs(5),
+        mcp.invoke_tool("unison_ping", json!({})),
+    )
+    .await??;
+    let sc = ping.structured_content.expect("ping structured");
+    assert_eq!(sc.get("connected"), Some(&json!(true)));
+    assert_eq!(sc.get("trust"), Some(&json!("custom")));
+
+    // スキーム省略表記 ("[::1]:port") で discover しても正規化一致により refreshed=true になる
+    let bare_ep = addr.to_string();
+    let bare_discover = timeout(
+        Duration::from_secs(5),
+        mcp.invoke_tool("unison_discover", json!({ "endpoint": bare_ep })),
+    )
+    .await??;
+    assert_eq!(
+        bare_discover
+            .structured_content
+            .as_ref()
+            .and_then(|v| v.get("refreshed")),
+        Some(&json!(true)),
+        "scheme-less equivalent endpoint must still match default endpoint for refresh"
+    );
+
+    // ca_cert ピン留め中は default endpoint でもスキーム省略表記でも trust="skip" は拒否される
+    for args in [
+        json!({ "trust": "skip" }),
+        json!({ "endpoint": bare_ep, "trust": "skip" }),
+    ] {
+        let downgrade_discover = timeout(
+            Duration::from_secs(5),
+            mcp.invoke_tool("unison_discover", args.clone()),
+        )
+        .await?;
+        assert!(
+            downgrade_discover.is_err(),
+            "unison_discover(trust=skip) must be rejected when ca_cert is configured ({args})"
+        );
+
+        let downgrade_ping =
+            timeout(Duration::from_secs(5), mcp.invoke_tool("unison_ping", args)).await?;
+        assert!(
+            downgrade_ping.is_err(),
+            "unison_ping(trust=skip) must be rejected when ca_cert is configured"
+        );
+    }
 
     handle.shutdown().await?;
     Ok(())

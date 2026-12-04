@@ -15,9 +15,15 @@ publish = false
 name = "unison"
 path = "src/main.rs"
 
+[features]
+default = ["post-quantum"]
+post-quantum = ["club-unison/post-quantum"]
+aws-lc-rs = ["club-unison/aws-lc-rs"]
+ring = ["club-unison/ring"]
+
 [dependencies]
 # club-unison: crates.io package、lib identifier は `unison`
-club-unison = { path = "../unison-protocol" }
+club-unison = { path = "../unison-protocol", default-features = false }
 
 # CLI
 clap.workspace = true
@@ -36,3 +42,6 @@ anyhow.workspace = true
 # Logging
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

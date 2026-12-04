@@ -13,7 +13,7 @@ use crate::proto;
 /// は同一 label で合意する必要があるため、 ここを SSOT とする。
 ///
 /// WebTransport 経路 ([`webtransport`]) は HTTP/3 上に乗るため ALPN は `"h3"`
-/// 固定 (`wtransport` 依存が内部で設定) であり、 本 const は適用されない。
+/// 固定 (`webtransport.rs` が `wtransport::tls::WEBTRANSPORT_ALPN` を明示設定) であり、 本 const は適用されない。
 pub const UNISON_ALPN: &[u8] = b"unison";
 
 /// アドレス文字列の解釈 (= 接続先の解決と SNI 名の導出)。
@@ -58,7 +58,7 @@ pub use discovery::{
     SCHEMA_UPDATED_EVENT, SchemaUpdatedEvent,
 };
 pub use dynamic::{DynamicChannel, DynamicError, DynamicProtocol};
-pub use mesh::{InternalMeshKeypair, MeshCa};
+pub use mesh::{InternalMeshKeypair, MeshCa, MeshKeyAlgorithm};
 pub use protocol_cache::ProtocolCache;
 pub use quic::{QuicClient, QuicServer};
 pub use schema_registry::{RegistryError, SchemaRegistry, ValidationError};
@@ -68,6 +68,48 @@ pub use server::{
 pub use stream::{TypedFrame, UnisonStream};
 pub use trust::TrustAnchors;
 pub use webtransport::WebTransportServer;
+
+#[cfg(not(any(feature = "ring", feature = "aws-lc-rs")))]
+compile_error!(
+    "club-unison requires at least one TLS crypto backend feature: enable `post-quantum` / `aws-lc-rs` (default) or `ring`."
+);
+
+/// Unison 内部で統一して使う `rustls::crypto::CryptoProvider`。
+///
+/// `ClientConfig::builder()` / `ServerConfig::builder()` のプロセス既定 provider 暗黙解決に
+/// 依存すると、下流バイナリの別依存が `rustls/aws-lc-rs` を有効化して `ring` と両方立った際に
+/// `CryptoProvider::install_default()` 未実行で実行時 panic する。
+/// Unison 自身が使う provider をこの 1 箇所で明示注入することで feature 混在時の panic を防ぐ。
+///
+/// バックエンド選択規則:
+/// - `feature = "aws-lc-rs"`（既定の `post-quantum` エイリアスを含む）有効時:
+///   `aws-lc-rs` + `prefer-post-quantum` によりハイブリッド PQC 鍵交換 `X25519MLKEM768` を最優先し、
+///   非対応 peer へは古典 ECDHE（`secp384r1` / `X25519` / `secp256r1`）へ自動フォールバックする。
+///   Cargo の additive feature 解決で `ring` と同時有効化された場合も `aws-lc-rs` を優先する。
+/// - `ring` のみ有効時（`default-features = false, features = ["ring"]`）:
+///   CMake 依存を避けたい環境向けに `ring` provider を使う。
+pub(crate) fn default_crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    use std::sync::{Arc, OnceLock};
+    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+    Arc::clone(PROVIDER.get_or_init(|| {
+        #[cfg(feature = "aws-lc-rs")]
+        {
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+        }
+        #[cfg(all(not(feature = "aws-lc-rs"), feature = "ring"))]
+        {
+            // `rustls 0.23.48+` は PQC KEX 非対応を理由に `ring::default_provider` を
+            // deprecated 扱いとしているが、明示的な `ring` 限定ビルドを維持するため許可する。
+            #[allow(deprecated)]
+            let provider = rustls::crypto::ring::default_provider();
+            Arc::new(provider)
+        }
+        #[cfg(not(any(feature = "aws-lc-rs", feature = "ring")))]
+        {
+            unreachable!("enforced by compile_error! above")
+        }
+    }))
+}
 
 /// グローバルなリクエストID生成（モジュール間で一意）
 pub(crate) fn generate_request_id() -> u64 {

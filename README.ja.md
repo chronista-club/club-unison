@@ -11,7 +11,8 @@ KDL スキーマベースの型安全な QUIC 通信フレームワーク。
 ```toml
 [dependencies]
 # crates.io package = `club-unison`、Rust crate identifier = `unison`
-club-unison = "2.4.1"
+# ハイブリッド耐量子鍵交換（aws-lc-rs による X25519MLKEM768）と ECDSA P-384 メッシュ証明書が既定で有効。
+club-unison = "2.5.0"
 tokio = { version = "1.52", features = ["full"] }
 ```
 
@@ -279,7 +280,7 @@ let state: Option<Bytes> = connected.slave().with_slot(1, |obj| obj.state.clone(
 > （`vX.Y.Z` = Rust workspace 版）に連動する（Swift client は独立 versioning しない）。
 >
 > ```swift
-> .package(url: "https://github.com/chronista-club/club-unison.git", from: "2.4.1")
+> .package(url: "https://github.com/chronista-club/club-unison.git", from: "2.5.0")
 > // target: .product(name: "UnisonClient", package: "club-unison")
 > ```
 >

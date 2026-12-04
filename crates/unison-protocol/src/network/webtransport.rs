@@ -179,16 +179,20 @@ impl WebTransportServer {
     pub async fn bind(&mut self, addr: SocketAddr) -> Result<()> {
         let identity = cert_source_to_identity(&self.cert_source)?;
 
-        // identity は ServerConfig へ move されるため、 先に cert hash を控える。
+        // identity から cert hash と Unison 統一 CryptoProvider 付き TLS 設定を構築する。
+        // `wtransport` 標準の `with_identity` は `wtransport/ring` と `wtransport/aws-lc-rs` が
+        // 同時に立ったとき `ring` を優先してしまうため、`with_custom_tls` 経由で
+        // `super::default_crypto_provider()`（`aws-lc-rs` 時は `X25519MLKEM768` 最優先）を注入する。
         let digest = identity.certificate_chain().as_slice()[0].hash();
         let cert_hash = digest.fmt(wtransport::tls::Sha256DigestFmt::BytesArray);
         // TS SDK 向けの区切り無し 64 文字 hex。 ブラウザの
         // `serverCertificateHashes` は leaf 証明書 DER 全体の SHA-256 を取る。
         let cert_hash_hex: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        let tls_config = build_webtransport_tls_config(&identity)?;
 
         let config = ServerConfig::builder()
             .with_bind_address(addr)
-            .with_identity(identity)
+            .with_custom_tls(tls_config)
             .keep_alive_interval(Some(std::time::Duration::from_secs(10)))
             .max_idle_timeout(Some(std::time::Duration::from_secs(60)))
             .context("wtransport max_idle_timeout 設定に失敗")?
@@ -325,6 +329,30 @@ fn cert_source_to_identity(source: &CertSource) -> Result<Identity> {
     Ok(Identity::new(chain, key))
 }
 
+/// [`Identity`] から Unison 統一 [`CryptoProvider`](super::default_crypto_provider) と
+/// HTTP/3 ALPN (`"h3"`) を備えた [`rustls::ServerConfig`] を構築する。
+fn build_webtransport_tls_config(identity: &Identity) -> Result<rustls::ServerConfig> {
+    let certs: Vec<rustls::pki_types::CertificateDer<'static>> = identity
+        .certificate_chain()
+        .as_slice()
+        .iter()
+        .map(|cert| rustls::pki_types::CertificateDer::from(cert.der().to_vec()))
+        .collect();
+    let private_key =
+        rustls::pki_types::PrivateKeyDer::try_from(identity.private_key().secret_der().to_vec())
+            .map_err(|e| anyhow::anyhow!("WebTransport 秘密鍵 DER の解釈に失敗: {e}"))?;
+
+    let mut tls_config =
+        rustls::ServerConfig::builder_with_provider(super::default_crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .context("WebTransport TLS 1.3 プロトコル設定に失敗")?
+            .with_no_client_auth()
+            .with_single_cert(certs, private_key)
+            .context("WebTransport サーバー証明書と秘密鍵の設定に失敗")?;
+    tls_config.alpn_protocols = vec![wtransport::tls::WEBTRANSPORT_ALPN.to_vec()];
+    Ok(tls_config)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -388,6 +416,68 @@ mod tests {
         assert!(
             hex.bytes().all(|b| b.is_ascii_hexdigit()),
             "plain hex は hex 文字のみであるべき"
+        );
+    }
+
+    /// WebTransport サーバーの TLS 設定も `default_crypto_provider()` を共有し、
+    /// `aws-lc-rs` 有効時（`ring` との同時有効化を含む）に `X25519MLKEM768` を最優先すること。
+    #[test]
+    fn webtransport_tls_config_uses_active_crypto_provider_kx_preference() {
+        let identity =
+            cert_source_to_identity(&CertSource::dev_localhost()).expect("dev cert identity");
+        let tls = build_webtransport_tls_config(&identity).expect("build_webtransport_tls_config");
+        let groups: Vec<rustls::NamedGroup> = tls
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|g| g.name())
+            .collect();
+
+        #[cfg(feature = "aws-lc-rs")]
+        assert_eq!(
+            groups.first().copied(),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+
+        #[cfg(not(feature = "aws-lc-rs"))]
+        {
+            assert!(!groups.contains(&rustls::NamedGroup::X25519MLKEM768));
+            assert!(matches!(
+                groups.first().copied(),
+                Some(rustls::NamedGroup::X25519 | rustls::NamedGroup::secp384r1)
+            ));
+        }
+
+        assert_eq!(
+            tls.alpn_protocols,
+            vec![wtransport::tls::WEBTRANSPORT_ALPN.to_vec()]
+        );
+    }
+
+    /// 証明書と秘密鍵が不一致の `CertSource::FromFile` を渡した際、panic せず `Err` を返すこと。
+    #[tokio::test]
+    async fn webtransport_bind_rejects_mismatched_cert_and_key_without_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let ck_a = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let ck_b = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+
+        let cert_path = dir.path().join("cert_a.pem");
+        let key_path = dir.path().join("key_b.pem");
+        std::fs::write(&cert_path, ck_a.cert.pem()).unwrap();
+        std::fs::write(&key_path, ck_b.signing_key.serialize_pem()).unwrap();
+
+        let protocol = Arc::new(ProtocolServer::new());
+        let mut wt = WebTransportServer::new(
+            protocol,
+            CertSource::FromFile {
+                cert_path,
+                key_path,
+            },
+        );
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        assert!(
+            wt.bind(addr).await.is_err(),
+            "mismatched cert and private key must return Err without panicking"
         );
     }
 }

@@ -1,7 +1,7 @@
 # spec/01: Unison Protocol - コアコンセプト仕様
 
 **バージョン**: 0.3.0-draft
-**最終更新**: 2026-11-04
+**最終更新**: 2026-12-04
 **ステータス**: Draft
 
 ---
@@ -390,6 +390,8 @@ pub struct ProtocolMessage {
 | 項目 | 説明 |
 |------|------|
 | プロトコル | TLS 1.3 (QUIC 内蔵) |
+| 鍵交換 (KEX) | 既定 (`post-quantum` / `aws-lc-rs` feature): raw QUIC / WebTransport ともにハイブリッド耐量子鍵交換 **`X25519MLKEM768`** を最優先し、非対応 peer へは TLS 1.3 ネゴシエーションで古典 ECDHE（`secp384r1` / `X25519` / `secp256r1`）へ自動フォールバックする。CMake 等のビルド制約環境向けに `default-features = false, features = ["ring"]` も選択可能 |
+| 証明書署名 | 内部 mesh / raw QUIC 自己署名の既定は **ECDSA P-384** (`secp384r1` + SHA-384)。 既存 P-256 証明書の読込・検証および WebTransport `serverCertificateHashes` 用 P-256 証明書に対応（TLS 1.3 ハンドシェイク署名の PQC 化は `rustls` / 標準化の成熟待ち） |
 | 前方秘匿性 | あり |
 | 0-RTT | 未使用 (early data は有効化していない) |
 | クライアント認証 | TLS client 証明書は使わない。 接続単位の認証は opt-in の `unison.auth` channel で行う (`ProtocolServer::enable_auth` / `ProtocolClient::connect_with_credential`、 [design/connection-auth.md](../../design/connection-auth.md)) |
@@ -402,14 +404,14 @@ library は trust model を選ばない。 server の証明書は `CertSource`�
 
 | server: `CertSource` | 用途 |
 |----------------------|------|
-| `SelfSigned { subject_alt_names }` | 起動時に rcgen で自己署名証明書を生成する。 `CertSource::dev_localhost()` (localhost / 127.0.0.1 / ::1、 **dev 専用**) と `CertSource::internal_mesh(sans)` はこの形を返す |
-| `Provided { certified_key }` | メモリ上の証明書チェーンと鍵。 内部 mesh の私設 CA (`MeshCa::issue`) もこの形を返す |
+| `SelfSigned { subject_alt_names }` | 起動時に rcgen で自己署名証明書（raw QUIC 既定 ECDSA P-384、WebTransport `serverCertificateHashes` 用のみ W3C 要件に従い P-256）を生成する。 `CertSource::dev_localhost()` (localhost / 127.0.0.1 / ::1、 **dev 専用**) と `CertSource::internal_mesh(sans)` はこの形を返す |
+| `Provided { certified_key }` | メモリ上の証明書チェーンと鍵。 内部 mesh の私設 CA (`MeshCa::issue`、既定 ECDSA P-384、`MeshKeyAlgorithm::EcdsaP256` も明示選択可) もこの形を返す |
 | `FromFile { cert_path, key_path }` | PEM ファイルから読む (k8s secret、 cert-manager 等) |
 
 | client: `TrustAnchors` | 用途 |
 |------------------------|------|
 | `System` | 公開 CA (webpki-roots の Mozilla bundle) を信頼する |
-| `Custom(certs)` | 指定した証明書だけを信頼する。 内部 mesh 用 (`InternalMeshKeypair::generate` / `MeshCa::trust_anchors`) |
+| `Custom(certs)` | 指定した証明書だけを信頼する。 内部 mesh 用 (`InternalMeshKeypair::generate` / `MeshCa::trust_anchors` / `TrustAnchors::from_pem_slice` / `TrustAnchors::from_pem_file`。CA ローテーション時は `[old_ca, new_ca]` 連結 PEM バンドルを渡す) |
 | `SkipVerification` | **dev 専用**。 server 証明書を検証しない。 接続先は loopback に限られ、 それ以外は接続前に error |
 
 ### 8.3 現在の制約
@@ -453,5 +455,5 @@ library は trust model を選ばない。 server の証明書は `CertSource`�
 ---
 
 **仕様バージョン**: 0.3.0-draft
-**最終更新**: 2026-11-04
+**最終更新**: 2026-12-04
 **ステータス**: Draft

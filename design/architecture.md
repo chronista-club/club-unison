@@ -55,7 +55,7 @@ Swift build+test を回す。
 | 用途 | クレート |
 |------|---------|
 | シリアライゼーション | serde, serde_json (JSON codec)、 buffa (wire、 protobuf) |
-| QUIC / TLS | quinn 0.11, rustls 0.23 (ring), rcgen (自己署名 / mesh CA), webpki-roots |
+| QUIC / TLS | quinn 0.11, rustls 0.23 (既定 aws-lc-rs / post-quantum `X25519MLKEM768`、`ring` も選択可), rcgen (自己署名 / mesh CA, 既定 P-384), webpki-roots |
 | WebTransport | wtransport 0.7 (ブラウザ ingress) |
 | 圧縮 | zstd |
 | 非同期ランタイム | tokio |

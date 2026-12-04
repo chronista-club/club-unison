@@ -18,13 +18,19 @@ path = "src/lib.rs"
 name = "unison-mcp"
 path = "src/main.rs"
 
+[features]
+default = ["post-quantum"]
+post-quantum = ["club-unison/post-quantum"]
+aws-lc-rs = ["club-unison/aws-lc-rs"]
+ring = ["club-unison/ring"]
+
 [dependencies]
 # MCP
 rmcp.workspace = true
 schemars.workspace = true
 
 # club-unison: crates.io package、lib identifier は `unison`
-club-unison = { path = "../unison-protocol" }
+club-unison = { path = "../unison-protocol", default-features = false }
 
 # Runtime
 tokio.workspace = true
@@ -46,3 +52,4 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 # 答えない MCP client をテストの中で立てる (test_small_elicitation.rs)。
 rmcp = { workspace = true, features = ["client"] }
+tempfile.workspace = true

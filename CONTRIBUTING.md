@@ -24,7 +24,7 @@ Unison Protocol への貢献に興味を持っていただきありがとうご�
 
 - Rust 1.95 以上 (workspace の MSRV)
 - Tokio 1.52 以上
-- rustls + ring (QUIC サポート用、 OpenSSL / BoringSSL は未使用)
+- rustls + aws-lc-rs (QUIC / ハイブリッド耐量子鍵交換 `X25519MLKEM768` 用、既定有効。CMake 制約環境では `default-features = false, features = ["ring"]` も選択可。OpenSSL は未使用)
 
 ### 開発環境のセットアップ
 

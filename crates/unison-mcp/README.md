@@ -61,6 +61,7 @@ See [`examples/unison.json`](examples/unison.json):
 
 - `endpoint` — default Unison server URL (= overridable per tool call)
 - `trust` — `"skip"` (dev、 self-signed) or `"system"` (= OS / webpki-roots)
+- `ca_cert` — path to a custom CA / rotation bundle PEM file for internal mesh servers (`MeshCa`; mutually exclusive with `trust`)
 
 ## Tools
 
@@ -92,7 +93,7 @@ Verify connectivity to an endpoint.
 | Arg | Type | Required |
 |---|---|---|
 | `endpoint` | string | only if no default in config |
-| `trust` | `"skip"` / `"system"` | no (default: config or `"skip"`) |
+| `trust` | `"skip"` / `"system"` | no (default: config `ca_cert` = `"custom"` [pins the bridge; `trust` overrides are rejected], else config `trust`, else `"skip"` on loopback / `"system"` on remote) |
 
 ### `unison_call` (escape hatch)
 
@@ -110,22 +111,22 @@ Send any request to a channel. No schema validation — useful for debugging or 
 
 Fetch the server's protocol KDL via the `unison.discovery` channel, return a summary of channels / requests / events.
 
-**Refresh semantics**: default endpoint (= config の endpoint) に対する discover は、
+**Refresh semantics**: default endpoint (= config の endpoint、スキーム省略等の同等表記を含む) に対する `trust` 引数無しの discover は、
 成功時に bridge の discovery を置き換えて synthesized tool set を更新する
 (= server の schema 進化に MCP session 中に追従)。 protocol hash が変わった場合は
-`notifications/tools/list_changed` を client に送る。 明示的に別 endpoint を指定した
-discover は one-off 照会で、 state を変えない (= response の `refreshed` field で判別可)。
+`notifications/tools/list_changed` を client に送る。 明示的に別 endpoint または `trust` を指定した
+discover は one-off 照会で、 state を変えない (= response の `refreshed` field で判別可。なお `ca_cert` 設定時は tool 引数 `trust` による上書き自体が拒否される)。
 
 | Arg | Type | Required |
 |---|---|---|
 | `endpoint` | string | only if no default in config |
-| `trust` | `"skip"` / `"system"` | no |
+| `trust` | `"skip"` / `"system"` | no (rejected when `ca_cert` is set in config) |
 
 **Response shape**:
 
 ```json
 {
-  "endpoint": "[::1]:7878",
+  "endpoint": "quic://[::1]:7878",
   "protocol_name": "my-protocol",
   "version": "1.0.0",
   "namespace": "my.namespace",
@@ -140,7 +141,8 @@ discover は one-off 照会で、 state を変えない (= response の `refresh
       "requests": ["Send", "Subscribe"],
       "events": ["Received"]
     }
-  ]
+  ],
+  "refreshed": true
 }
 ```
 
@@ -162,7 +164,7 @@ Claude Code (AI agent)
 Internally:
 
 - `src/main.rs` — clap arg parsing + stdio MCP entry
-- `src/config.rs` — `BridgeConfig` (optional default endpoint + trust)
+- `src/config.rs` — `BridgeConfig` (optional default endpoint + trust / `ca_cert`)
 - `src/bridge.rs` — `UnisonBridge` (= shared state)
 - `src/tools.rs` — 3 tool implementations (= `unison_ping`, `unison_call`, `unison_discover`)
 

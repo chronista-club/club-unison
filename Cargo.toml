@@ -7,7 +7,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "2.4.1"
+version = "2.5.0"
 edition = "2024"
 authors = ["Mako<mito@chronista.club>"]
 license = "MIT"
@@ -24,18 +24,19 @@ serde_json = "1.0"
 tokio = { version = "1.54", features = ["full"] }
 
 # QUIC support
-quinn = "0.11"
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+# TLS 暗号バックエンド（`ring` / `aws-lc-rs`）は `club-unison` 側の Cargo feature で選択する。
+quinn = { version = "0.11", default-features = false, features = ["log", "platform-verifier", "runtime-tokio", "bloom"] }
+rustls = { version = "0.23.48", default-features = false, features = ["std"] }
 # x509-parser feature: MeshCa::from_pem が CA cert PEM から Issuer を
 # 復元する (Issuer::from_ca_cert_pem) のに必要。
-rcgen = { version = "0.14", features = ["x509-parser"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "x509-parser"] }
 webpki-roots = "1.0"
 futures-util = "0.3"
 # 自己署名 cert の validity 期間設定用 (rcgen の date 型に合わせる)
 time = "0.3"
 
 # WebTransport (= QUIC + HTTP/3) — ブラウザ ingress 用 (Phase 6a)
-wtransport = "0.7"
+wtransport = { version = "0.7", default-features = false, features = ["self-signed"] }
 
 # Error handling
 thiserror = "2.0"

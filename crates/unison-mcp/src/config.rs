@@ -14,7 +14,7 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Bridge 全体の config。 全 field optional、 omit 時は tool 引数に従う。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -26,6 +26,10 @@ pub struct BridgeConfig {
     /// Default trust mode (= `"skip"` / `"system"`)、 tool arg で override 可能
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust: Option<TrustMode>,
+
+    /// Custom CA certificate / bundle PEM path for internal mesh servers (mutually exclusive with `trust`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_cert: Option<PathBuf>,
 }
 
 /// Trust anchor mode (= unison::network::TrustAnchors に対応する serializable enum)
@@ -52,9 +56,25 @@ impl TrustMode {
             Self::System => unison::network::TrustAnchors::System,
         }
     }
+
+    /// 構造化レスポンス / ログ用の小文字ラベル
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Skip => "skip",
+            Self::System => "system",
+        }
+    }
 }
 
 impl BridgeConfig {
+    /// 設定の整合性を検証する（`trust` と `ca_cert` の同時指定を拒否）。
+    pub fn validate(&self) -> Result<()> {
+        if self.trust.is_some() && self.ca_cert.is_some() {
+            anyhow::bail!("BridgeConfig cannot specify both `trust` and `ca_cert`; choose one");
+        }
+        Ok(())
+    }
+
     /// JSON ファイルから config を読み込む
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
@@ -62,6 +82,8 @@ impl BridgeConfig {
             std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
         let cfg: Self =
             serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+        cfg.validate()
+            .with_context(|| format!("validate {}", path.display()))?;
         Ok(cfg)
     }
 }
@@ -75,6 +97,7 @@ mod tests {
         let cfg = BridgeConfig {
             endpoint: Some("quic://[::1]:7878".to_string()),
             trust: Some(TrustMode::System),
+            ca_cert: None,
         };
         let json = serde_json::to_string(&cfg).unwrap();
         let restored: BridgeConfig = serde_json::from_str(&json).unwrap();
@@ -104,5 +127,30 @@ mod tests {
         assert_eq!(json, r#""skip""#);
         let json = serde_json::to_string(&TrustMode::System).unwrap();
         assert_eq!(json, r#""system""#);
+    }
+
+    #[test]
+    fn config_parses_ca_cert_and_rejects_conflict_with_trust() {
+        let cfg: BridgeConfig = serde_json::from_str(
+            r#"{ "endpoint": "quic://cp.internal:7878", "ca_cert": "/etc/unison/ca-bundle.pem" }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.ca_cert.as_deref(),
+            Some(Path::new("/etc/unison/ca-bundle.pem"))
+        );
+        cfg.validate().expect("ca_cert without trust is valid");
+
+        let dir = tempfile::tempdir().unwrap();
+        let bad_cfg_path = dir.path().join("bad.json");
+        std::fs::write(
+            &bad_cfg_path,
+            r#"{ "trust": "system", "ca_cert": "/etc/unison/ca.pem" }"#,
+        )
+        .unwrap();
+        assert!(
+            BridgeConfig::from_file(&bad_cfg_path).is_err(),
+            "setting both trust and ca_cert in BridgeConfig must fail validation"
+        );
     }
 }

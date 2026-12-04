@@ -29,9 +29,23 @@ QUIC は仕様（RFC 9001 §8.1）で ALPN を必須とする。raw QUIC の ser
 >   ビルドし直す必要がある**（旧 lock の 1.0.x は empty ALPN → 拒否される）。
 > - **WebTransport（TS）**: HTTP/3 の `"h3"` 別 ingress なので**無影響**。
 >
-> WebTransport 経路は HTTP/3 上のため ALPN は `"h3"` 固定（`wtransport` 依存が内部
-> 設定）で、本 const は適用されない（別 ingress）。回帰テスト:
+> WebTransport 経路は HTTP/3 上のため ALPN は `"h3"` 固定（`webtransport.rs` が
+> `wtransport::tls::WEBTRANSPORT_ALPN` を明示設定）で、本 const は適用されない（別 ingress）。回帰テスト:
 > `crates/unison-protocol/tests/test_medium_alpn_enforcement.rs`。
+
+### TLS 暗号バックエンドと PQC 鍵交換（v2.5.0+）
+
+`network/mod.rs` の `default_crypto_provider()` が、`QuicClient` (`trust.rs`)・`QuicServer` (`quic.rs`)・`WebTransportServer` (`webtransport.rs`)・証明書秘密鍵ロード (`cert.rs` / `mesh.rs`) のすべてに注入する `rustls::crypto::CryptoProvider` の単一正本（SSOT）を担う:
+
+1. **暗黙 provider 解決の排除**: `rustls::ClientConfig::builder()` ではなく `builder_with_provider(default_crypto_provider())` を全箇所で使うため、下流バイナリの別依存が `rustls/aws-lc-rs` と `rustls/ring` を同時に有効化しても `CryptoProvider::install_default()` 未実行による実行時 panic が起きない。
+2. **Cargo feature 切り替え**:
+   - 既定 (`default = ["post-quantum"]` = `aws-lc-rs`): `rustls/aws-lc-rs` + `rustls/prefer-post-quantum` を有効化し、鍵交換リストの先頭にハイブリッド PQC **`X25519MLKEM768`** を置く。Cargo の additive feature 解決で `ring` と同時有効化された場合も `aws-lc-rs` を優先する。
+   - 古典限定 (`default-features = false, features = ["ring"]`): CMake 等のビルド制約環境向けに `ring` provider を選択できる。
+   - **WebTransport の落とし穴回避**: `wtransport::ServerConfigBuilder::with_identity` は `wtransport/ring` と `wtransport/aws-lc-rs` が両方立つと内部で `ring` を優先してしまうため、`webtransport.rs` では `with_custom_tls` を使って `default_crypto_provider()` と `"h3"` ALPN を明示注入している。
+   - **段階導入互換**: TLS 1.3 の `supported_groups` には `secp384r1` / `X25519` / `secp256r1` を残しているため、PQC 対応 peer 同士は 1-RTT で `X25519MLKEM768` を確立し、古典 `ring` peer とは自動で古典 ECDHE（`secp384r1` / `X25519`）にフォールバックする。
+3. **証明書鍵種と CA ローテーション**:
+   - `MeshCa` / `InternalMeshKeypair` / raw QUIC `CertSource::SelfSigned` の既定は **ECDSA P-384** (`MeshKeyAlgorithm::EcdsaP384`)。WebTransport `serverCertificateHashes` 用の短命自己署名証明書のみ W3C 仕様要件に従い ECDSA P-256 + 13 日有効期間を維持する。
+   - 無停止 CA ローテーション用に `TrustAnchors::from_pem_slice` / `from_pem_file` が単一パス状態機械で複数 `CERTIFICATE` セクション（新旧 CA バンドル）を厳格検証して読み込む。
 
 全体のアーキテクチャ層における位置付け:
 

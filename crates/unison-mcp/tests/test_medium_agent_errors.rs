@@ -121,6 +121,7 @@ async fn start_mcp(endpoint: &str) -> Result<UnisonMcp> {
     let config = BridgeConfig {
         endpoint: Some(format!("quic://{endpoint}")),
         trust: Some(TrustMode::Skip),
+        ca_cert: None,
     };
     Ok(UnisonMcp::new(UnisonBridge::new(config).await?))
 }

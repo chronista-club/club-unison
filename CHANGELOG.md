@@ -6,6 +6,26 @@
 このプロジェクトは [セマンティックバージョニング](https://semver.org/lang/ja/) に準拠しています。
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-04 — ハイブリッド耐量子鍵交換 X25519MLKEM768 と ECDSA P-384 既定化
+
+> raw QUIC（`QuicClient` / `QuicServer`）と WebTransport（`WebTransportServer`）の既定 TLS 暗号バックエンドを `aws-lc-rs`（`post-quantum` feature）へ移行してハイブリッド耐量子鍵交換 **`X25519MLKEM768`** を既定有効化し、あわせて内部 Mesh CA（`MeshCa` / `InternalMeshKeypair`）と raw QUIC 自己署名証明書の既定鍵種を **ECDSA P-384** へ引き上げ、無停止 CA ローテーション用 PEM バンドル対応（ライブラリ / CLI / MCP）を追加した版。TLS 1.3 ネゴシエーションと P-256 読込互換により、既存の旧 client / server とも無停止で相互接続を維持する。
+
+### Added
+
+- Cargo feature `post-quantum`（= `aws-lc-rs`、既定有効）および `ring` を `club-unison`・`unison-cli`・`unison-mcp` に追加（CMake 制約環境では `default-features = false, features = ["ring"]` で古典限定ビルドを選択可能） (#147)。
+- `MeshKeyAlgorithm`（`EcdsaP256` / `EcdsaP384`）および `MeshCa::generate_with_algorithm` / `MeshCa::issue_with_algorithm` / `MeshCa::ca_cert_pem` / `InternalMeshKeypair::generate_with_algorithm` を追加 (#146)。
+- デュアルルート CA ローテーション（`old_ca.pem + new_ca.pem` 連結バンドル）向けに `TrustAnchors::from_pem_slice` / `TrustAnchors::from_pem_file` を追加 (#146)。
+- `unison-cli`（`ping` / `call` / `sniff`）に `--ca-cert <PEM>`、`unison-mcp` の `BridgeConfig` に `"ca_cert"` を追加（内部 Mesh CA サーバーへの検証付き接続に対応） (#146)。
+
+### Changed
+
+- 既定の TLS 暗号バックエンドを `ring` から **`aws-lc-rs`（`post-quantum` feature）** へ切り替え、raw QUIC（`QuicClient` / `QuicServer`）と WebTransport（`WebTransportServer`）の双方でハイブリッド耐量子鍵交換 **`X25519MLKEM768`** を既定で最優先ネゴシエートするよう変更（未対応の古典 peer とは自動で `secp384r1` / `X25519` へフォールバック） (#147)。
+- `MeshCa::generate` / `MeshCa::issue` / `InternalMeshKeypair::generate` / raw QUIC 自己署名証明書の既定鍵種を ECDSA P-256 から **ECDSA P-384（`secp384r1` + SHA-384）** へ引き上げ（既存の P-256 CA PEM の `MeshCa::from_pem` 読込および検証互換は維持。WebTransport `serverCertificateHashes` 用自己署名証明書のみ W3C 要件に従い P-256 を維持） (#146)。
+
+### Fixed
+
+- `rustls::ClientConfig` / `ServerConfig` / 秘密鍵ロードの `CryptoProvider` を内部で明示注入に統一し、下流バイナリで `rustls/aws-lc-rs` と `ring` が同時有効化された際の暗黙 provider 解決 panic および `wtransport` の `ring` 優先挙動を解消 (#146, #147)。
+
 ## [2.4.1] - 2026-11-24 — README の State Sync (unison::sync) 紹介追加と crates.io / GitHub リンク修正
 
 > crates.io 上の README 表示にも `State Sync (unison::sync)` セクションと修正済み絶対 URL リンクを反映するドキュメント・メタデータ更新パッチ。Rust API・wire format の変更なし。

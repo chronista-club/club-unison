@@ -34,6 +34,10 @@ pub struct CallArgs {
     #[arg(long, value_enum, default_value = "skip")]
     pub trust: TrustMode,
 
+    /// カスタム CA 証明書 / バンドル PEM ファイル (内部 Mesh CA 用、`--trust` と排他)
+    #[arg(long, conflicts_with = "trust")]
+    pub ca_cert: Option<std::path::PathBuf>,
+
     /// response 待ちタイムアウト (ミリ秒、省略時は channel 既定値)
     #[arg(long)]
     pub timeout: Option<u64>,
@@ -44,7 +48,7 @@ pub async fn run(args: CallArgs) -> Result<()> {
     let payload: serde_json::Value = serde_json::from_str(&args.payload)
         .with_context(|| format!("--payload is not valid JSON: {}", args.payload))?;
 
-    let client = crate::connect(&args.url, args.trust).await?;
+    let client = crate::connect(&args.url, args.trust, args.ca_cert.as_deref()).await?;
     eprintln!(
         "connected to {} — opening channel '{}'",
         args.url, args.channel

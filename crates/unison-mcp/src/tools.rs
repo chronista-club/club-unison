@@ -230,9 +230,11 @@ pub struct PingArgs {
     pub endpoint: Option<String>,
 
     /// Certificate trust mode: `"skip"` (accept self-signed certs; dev/loopback
-    /// servers) or `"system"` (OS trust store; public servers). Defaults to the
-    /// config value; without one, loopback endpoints get `skip` and remote
-    /// endpoints get `system`.
+    /// servers only) or `"system"` (OS trust store; public servers). Defaults
+    /// to the config's `ca_cert` (`"custom"`, which pins the bridge to that CA
+    /// and rejects any `trust` override) or `trust`; if neither is set,
+    /// loopback endpoints default to `"skip"` and remote endpoints default to
+    /// `"system"`.
     #[serde(default)]
     pub trust: Option<TrustMode>,
 }
@@ -256,8 +258,9 @@ pub struct CallArgs {
     /// validation); the server may still reject it.
     pub payload: serde_json::Value,
 
-    /// Certificate trust mode: `"skip"` or `"system"`. See `unison_ping` for
-    /// the default rules.
+    /// Certificate trust mode: `"skip"` or `"system"`. Rejected when `ca_cert`
+    /// is configured in the bridge config. See `unison_ping` for the default
+    /// rules.
     #[serde(default)]
     pub trust: Option<TrustMode>,
 }
@@ -265,13 +268,16 @@ pub struct CallArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct DiscoverArgs {
     /// Unison server endpoint URL, e.g. `quic://[::1]:7878`. Optional when the
-    /// bridge config provides a default endpoint; omitting it targets the
-    /// default endpoint and refreshes the synthesized tool set.
+    /// bridge config provides a default endpoint; omitting `endpoint` (or
+    /// passing an equivalent URL for the default endpoint) without `trust`
+    /// refreshes the synthesized tool set.
     #[serde(default)]
     pub endpoint: Option<String>,
 
-    /// Certificate trust mode: `"skip"` or `"system"`. See `unison_ping` for
-    /// the default rules.
+    /// Certificate trust mode: `"skip"` or `"system"` for one-off discovery
+    /// when `ca_cert` is not configured. Rejected when `ca_cert` is configured,
+    /// and passing an explicit `trust` always runs in one-off mode without
+    /// refreshing synthesized tools.
     #[serde(default)]
     pub trust: Option<TrustMode>,
 }
@@ -334,7 +340,7 @@ async fn connect_client(
     endpoint_arg: Option<&str>,
     trust_arg: Option<TrustMode>,
     peer: Option<&Peer<RoleServer>>,
-) -> Result<(unison::ProtocolClient, String), McpError> {
+) -> Result<(unison::ProtocolClient, String, &'static str), McpError> {
     use unison::ProtocolClient;
     use unison::network::quic::QuicClient;
 
@@ -351,25 +357,30 @@ async fn connect_client(
                 )
             })?,
     };
-    let trust = bridge.resolve_trust(trust_arg, &endpoint);
+    let (anchors, trust_label) = bridge
+        .resolve_trust_anchors(trust_arg, &endpoint)
+        .map_err(|msg| McpError::invalid_request(msg, None))?;
 
     let quic = QuicClient::builder()
-        .trust_anchors(trust.to_anchors())
+        .trust_anchors(anchors)
         .build()
         .map_err(|e| McpError::internal_error(format!("client init failed: {e}"), None))?;
     let client = ProtocolClient::new(quic);
 
     client.connect(&endpoint).await.map_err(|e| {
+        let hint = if trust_label == "custom" {
+            "Is the server running, and is its certificate signed by the configured `ca_cert` \
+             with a matching SAN?"
+        } else {
+            "Is the server running? For loopback dev servers use trust=\"skip\"."
+        };
         McpError::internal_error(
-            format!(
-                "connect to {endpoint} failed (trust={trust:?}): {e}. \
-                 Is the server running? For self-signed dev servers use trust=\"skip\"."
-            ),
+            format!("connect to {endpoint} failed (trust={trust_label}): {e}. {hint}"),
             None,
         )
     })?;
 
-    Ok((client, endpoint))
+    Ok((client, endpoint, trust_label))
 }
 
 async fn handle_ping(
@@ -377,13 +388,12 @@ async fn handle_ping(
     args: PingArgs,
     peer: Option<&Peer<RoleServer>>,
 ) -> Result<CallToolResult, McpError> {
-    let (_client, endpoint) =
+    let (_client, endpoint, trust_label) =
         connect_client(bridge, args.endpoint.as_deref(), args.trust, peer).await?;
-    let trust = bridge.resolve_trust(args.trust, &endpoint);
     Ok(CallToolResult::structured(serde_json::json!({
         "connected": true,
         "endpoint": endpoint,
-        "trust": format!("{trust:?}").to_lowercase(),
+        "trust": trust_label,
     })))
 }
 
@@ -392,7 +402,7 @@ async fn handle_call(
     args: CallArgs,
     peer: Option<&Peer<RoleServer>>,
 ) -> Result<CallToolResult, McpError> {
-    let (client, _endpoint) =
+    let (client, _endpoint, _trust_label) =
         connect_client(bridge, args.endpoint.as_deref(), args.trust, peer).await?;
 
     let channel = client.open_channel(&args.channel_name).await.map_err(|e| {
@@ -433,7 +443,7 @@ async fn handle_discover(
 ) -> Result<CallToolResult, McpError> {
     use unison::network::DynamicProtocol;
 
-    let (client, endpoint) =
+    let (client, endpoint, _trust_label) =
         connect_client(bridge, args.endpoint.as_deref(), args.trust, peer).await?;
     let client = Arc::new(client);
 
@@ -477,10 +487,11 @@ async fn handle_discover(
         "refreshed": false,
     });
 
-    // default endpoint への discover は bridge の discovery を refresh する
-    // (= server の schema 進化に MCP session 中に追従する live bridge)。
-    // 明示的に別 endpoint を指定した discover は one-off 照会で state を触らない。
-    if bridge.resolve_endpoint(None) == Some(endpoint.as_str()) {
+    // default endpoint (= 正規化一致を含む) かつ明示 `args.trust` 上書き無しの discover のみ
+    // bridge の discovery を refresh する (= server の schema 進化に MCP session 中に追従)。
+    // 明示的に別 endpoint または別 trust を指定した discover は one-off 照会とし、
+    // 永続接続 (bridge.discovered) の trust 方針を絶対に汚染しない。
+    if bridge.is_default_endpoint(&endpoint) && args.trust.is_none() {
         let old_hash = bridge.set_discovered(DiscoveredProtocol {
             proto: Arc::new(proto),
         });
