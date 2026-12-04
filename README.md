@@ -11,6 +11,7 @@ A type-safe QUIC communication framework, defined by KDL schema.
 ```toml
 [dependencies]
 # crates.io package = `club-unison`, Rust crate identifier = `unison`
+# Hybrid post-quantum key exchange (`X25519MLKEM768` via `aws-lc-rs`) and ECDSA P-384 mesh certs are enabled by default.
 club-unison = "2.4.1"
 tokio = { version = "1.52", features = ["full"] }
 ```

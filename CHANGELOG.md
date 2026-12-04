@@ -8,13 +8,15 @@
 
 ### Added
 
-- `MeshKeyAlgorithm`（`EcdsaP256` / `EcdsaP384`）および `MeshCa::generate_with_algorithm` / `MeshCa::issue_with_algorithm` / `MeshCa::ca_cert_pem` / `InternalMeshKeypair::generate_with_algorithm` を追加。
-- デュアルルート CA ローテーション（`old_ca.pem + new_ca.pem` 連結バンドル）向けに `TrustAnchors::from_pem_slice` / `TrustAnchors::from_pem_file` を追加。
-- `unison-cli`（`ping` / `call` / `sniff`）に `--ca-cert <PEM>`、`unison-mcp` の `BridgeConfig` に `"ca_cert"` を追加（内部 Mesh CA サーバーへの検証付き接続に対応）。
+- Cargo feature `post-quantum`（= `aws-lc-rs`、既定有効）および `ring` を `club-unison`・`unison-cli`・`unison-mcp` に追加（CMake 制約環境では `default-features = false, features = ["ring"]` で古典限定ビルドを選択可能）。
+- `MeshKeyAlgorithm`（`EcdsaP256` / `EcdsaP384`）および `MeshCa::generate_with_algorithm` / `MeshCa::issue_with_algorithm` / `MeshCa::ca_cert_pem` / `InternalMeshKeypair::generate_with_algorithm` を追加 (#146)。
+- デュアルルート CA ローテーション（`old_ca.pem + new_ca.pem` 連結バンドル）向けに `TrustAnchors::from_pem_slice` / `TrustAnchors::from_pem_file` を追加 (#146)。
+- `unison-cli`（`ping` / `call` / `sniff`）に `--ca-cert <PEM>`、`unison-mcp` の `BridgeConfig` に `"ca_cert"` を追加（内部 Mesh CA サーバーへの検証付き接続に対応） (#146)。
 
 ### Changed
 
-- `MeshCa::generate` / `MeshCa::issue` / `InternalMeshKeypair::generate` / raw QUIC 自己署名証明書の既定鍵種を ECDSA P-256 から **ECDSA P-384（`secp384r1` + SHA-384）** へ引き上げ（既存の P-256 CA PEM の `MeshCa::from_pem` 読込および検証互換は維持。WebTransport `serverCertificateHashes` 用自己署名証明書のみ W3C 要件に従い P-256 を維持）。
+- 既定の TLS 暗号バックエンドを `ring` から **`aws-lc-rs`（`post-quantum` feature）** へ切り替え、raw QUIC（`QuicClient` / `QuicServer`）と WebTransport（`WebTransportServer`）の双方でハイブリッド耐量子鍵交換 **`X25519MLKEM768`** を既定で最優先ネゴシエートするよう変更（未対応の古典 peer とは自動で `secp384r1` / `X25519` へフォールバック）。
+- `MeshCa::generate` / `MeshCa::issue` / `InternalMeshKeypair::generate` / raw QUIC 自己署名証明書の既定鍵種を ECDSA P-256 から **ECDSA P-384（`secp384r1` + SHA-384）** へ引き上げ（既存の P-256 CA PEM の `MeshCa::from_pem` 読込および検証互換は維持。WebTransport `serverCertificateHashes` 用自己署名証明書のみ W3C 要件に従い P-256 を維持） (#146)。
 
 ### Fixed
 

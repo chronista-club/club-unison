@@ -11,6 +11,7 @@ KDL スキーマベースの型安全な QUIC 通信フレームワーク。
 ```toml
 [dependencies]
 # crates.io package = `club-unison`、Rust crate identifier = `unison`
+# ハイブリッド耐量子鍵交換（aws-lc-rs による X25519MLKEM768）と ECDSA P-384 メッシュ証明書が既定で有効。
 club-unison = "2.4.1"
 tokio = { version = "1.52", features = ["full"] }
 ```

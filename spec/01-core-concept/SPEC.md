@@ -1,7 +1,7 @@
 # spec/01: Unison Protocol - コアコンセプト仕様
 
 **バージョン**: 0.3.0-draft
-**最終更新**: 2026-11-04
+**最終更新**: 2026-12-04
 **ステータス**: Draft
 
 ---
@@ -390,6 +390,8 @@ pub struct ProtocolMessage {
 | 項目 | 説明 |
 |------|------|
 | プロトコル | TLS 1.3 (QUIC 内蔵) |
+| 鍵交換 (KEX) | 既定 (`post-quantum` / `aws-lc-rs` feature): raw QUIC / WebTransport ともにハイブリッド耐量子鍵交換 **`X25519MLKEM768`** を最優先し、非対応 peer へは TLS 1.3 ネゴシエーションで古典 ECDHE（`secp384r1` / `X25519` / `secp256r1`）へ自動フォールバックする。CMake 等のビルド制約環境向けに `default-features = false, features = ["ring"]` も選択可能 |
+| 証明書署名 | 内部 mesh / raw QUIC 自己署名の既定は **ECDSA P-384** (`secp384r1` + SHA-384)。 既存 P-256 証明書の読込・検証および WebTransport `serverCertificateHashes` 用 P-256 証明書に対応（TLS 1.3 ハンドシェイク署名の PQC 化は `rustls` / 標準化の成熟待ち） |
 | 前方秘匿性 | あり |
 | 0-RTT | 未使用 (early data は有効化していない) |
 | クライアント認証 | TLS client 証明書は使わない。 接続単位の認証は opt-in の `unison.auth` channel で行う (`ProtocolServer::enable_auth` / `ProtocolClient::connect_with_credential`、 [design/connection-auth.md](../../design/connection-auth.md)) |
@@ -453,5 +455,5 @@ library は trust model を選ばない。 server の証明書は `CertSource`�
 ---
 
 **仕様バージョン**: 0.3.0-draft
-**最終更新**: 2026-11-04
+**最終更新**: 2026-12-04
 **ステータス**: Draft
