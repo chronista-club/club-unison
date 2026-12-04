@@ -26,6 +26,27 @@ rust-version.workspace = true
 name = "unison"
 path = "src/lib.rs"
 
+[features]
+default = ["post-quantum"]
+# 既定の TLS 暗号バックエンド: aws-lc-rs + ハイブリッド耐量子鍵交換（X25519MLKEM768 最優先、非対応 peer へは古典 ECDHE へ自動フォールバック）。
+# Cargo の additive feature 解決で `ring` と同時有効化された場合も `aws-lc-rs` を優先する。
+aws-lc-rs = [
+    "rustls/aws-lc-rs",
+    "rustls/prefer-post-quantum",
+    "quinn/rustls-aws-lc-rs",
+    "wtransport/aws-lc-rs",
+    "rcgen/aws_lc_rs",
+]
+# 意図ベースのエントリポイント（`aws-lc-rs` のエイリアス、既定有効）。
+post-quantum = ["aws-lc-rs"]
+# CMake 等のビルド制約環境向けの古典限定バックエンド（`default-features = false, features = ["ring"]` で選択）。
+ring = [
+    "rustls/ring",
+    "quinn/rustls-ring",
+    "wtransport/ring",
+    "rcgen/ring",
+]
+
 [dependencies]
 # Serialization
 serde.workspace = true

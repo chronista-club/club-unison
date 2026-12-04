@@ -59,7 +59,10 @@ jobs:
       # 以前は --lib だけが -D warnings で、 tests は continue-on-error だった
       # ため、 test / bench / bin の警告が無期限に溜まっていた。
       - name: Run clippy (all targets)
-        run: cargo clippy --all-targets --workspace -- -D warnings
+        run: |
+          cargo clippy --all-targets --workspace -- -D warnings
+          cargo clippy --all-targets --workspace --all-features -- -D warnings
+          cargo clippy --all-targets --workspace --no-default-features --features ring -- -D warnings
 
   # ===========================================
   # テスト
@@ -107,6 +110,18 @@ jobs:
       - name: Run tests (Medium, 実 QUIC)
         run: cargo test --workspace --verbose -- --ignored
 
+      # 既定 (`post-quantum` = `aws-lc-rs` + `X25519MLKEM768`) に加え、
+      # `ring` 限定構成 (`--no-default-features --features ring`) と additive 併存 (`--all-features`) でも
+      # 鍵交換ネゴシエーション・古典 peer フォールバック・WebTransport セッションを確認する。
+      - name: Run tests (ring fallback & all-features)
+        run: |
+          cargo test -p club-unison --no-default-features --features ring --lib network::
+          cargo test -p club-unison --no-default-features --features ring --test test_small_pqc_kex
+          cargo test -p club-unison --no-default-features --features ring --test test_medium_pqc_kex -- --ignored
+          cargo test -p club-unison --all-features --lib network::
+          cargo test -p club-unison --all-features --test test_small_pqc_kex
+          cargo test -p club-unison --all-features --test test_medium_pqc_kex -- --ignored
+
   # ===========================================
   # 依存関係チェック（ライセンス・セキュリティ）
   # ===========================================
@@ -123,7 +138,10 @@ jobs:
         uses: taiki-e/install-action@cargo-deny
 
       - name: Check dependencies
-        run: cargo deny check
+        run: |
+          cargo deny check
+          cargo deny --all-features check
+          cargo deny --no-default-features --features ring check
 
       # Ruby native extension は別 workspace で、その Cargo.lock は gem に同梱されて
       # 利用者のビルドに使われる。root の deny.toml で同じ基準を当てる。
@@ -156,7 +174,10 @@ jobs:
           restore-keys: msrv-
 
       - name: Check MSRV
-        run: cargo check --workspace
+        run: |
+          cargo check --workspace
+          cargo check --workspace --all-features
+          cargo check --workspace --no-default-features --features ring
 
   # ===========================================
   # TS SDK 型チェック
