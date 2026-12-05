@@ -6,6 +6,11 @@
 このプロジェクトは [セマンティックバージョニング](https://semver.org/lang/ja/) に準拠しています。
 ## [Unreleased]
 
+### Changed
+
+- Ruby native extension を `club-unison 2.5.0` に上げ、依存の floor も 2.5.0 に更新（`ring` 依存を外し `aws-lc-rs` / `X25519MLKEM768` + `rustls 0.23.48` へ統一）。
+- `rmcp` の最小バージョンを `3.12` に引き上げ、全ワークスペースから `chrono` が外れたことに伴い `deny.toml` の `RUSTSEC-2026-0543` 例外を撤去。
+
 ## [2.5.0] - 2026-12-04 — ハイブリッド耐量子鍵交換 X25519MLKEM768 と ECDSA P-384 既定化
 
 > raw QUIC（`QuicClient` / `QuicServer`）と WebTransport（`WebTransportServer`）の既定 TLS 暗号バックエンドを `aws-lc-rs`（`post-quantum` feature）へ移行してハイブリッド耐量子鍵交換 **`X25519MLKEM768`** を既定有効化し、あわせて内部 Mesh CA（`MeshCa` / `InternalMeshKeypair`）と raw QUIC 自己署名証明書の既定鍵種を **ECDSA P-384** へ引き上げ、無停止 CA ローテーション用 PEM バンドル対応（ライブラリ / CLI / MCP）を追加した版。TLS 1.3 ネゴシエーションと P-256 読込互換により、既存の旧 client / server とも無停止で相互接続を維持する。
