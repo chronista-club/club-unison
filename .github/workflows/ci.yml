@@ -118,9 +118,11 @@ jobs:
           cargo test -p club-unison --no-default-features --features ring --lib network::
           cargo test -p club-unison --no-default-features --features ring --test test_small_pqc_kex
           cargo test -p club-unison --no-default-features --features ring --test test_medium_pqc_kex -- --ignored
+          cargo test -p club-unison --no-default-features --features ring --test test_medium_udp_schedule_proxy -- --ignored
           cargo test -p club-unison --all-features --lib network::
           cargo test -p club-unison --all-features --test test_small_pqc_kex
           cargo test -p club-unison --all-features --test test_medium_pqc_kex -- --ignored
+          cargo test -p club-unison --all-features --test test_medium_udp_schedule_proxy -- --ignored
 
   # ===========================================
   # 依存関係チェック（ライセンス・セキュリティ）
