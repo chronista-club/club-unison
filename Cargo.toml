@@ -26,7 +26,7 @@ tokio = { version = "1.54", features = ["full"] }
 # QUIC support
 # TLS 暗号バックエンド（`ring` / `aws-lc-rs`）は `club-unison` 側の Cargo feature で選択する。
 quinn = { version = "0.11", default-features = false, features = ["log", "platform-verifier", "runtime-tokio", "bloom"] }
-rustls = { version = "0.23.48", default-features = false, features = ["std"] }
+rustls = { version = "0.23.49", default-features = false, features = ["std"] }
 # x509-parser feature: MeshCa::from_pem が CA cert PEM から Issuer を
 # 復元する (Issuer::from_ca_cert_pem) のに必要。
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "x509-parser"] }

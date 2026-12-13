@@ -230,8 +230,10 @@ fn pqc_and_classical_peers_fall_back_cleanly_in_both_directions() {
     ];
     let x25519_first_provider = Arc::new(x25519_first_provider);
 
-    // Direction 1a: Fresh PQC Unison client (X25519MLKEM768 key share) -> ring 0.23.48 classical server
-    // Expects HelloRetryRequest (server_flights == 2) -> secp384r1
+    // Direction 1a: Fresh PQC Unison client -> ring 0.23.48+ classical server ([SECP384R1, X25519, SECP256R1]).
+    // Since rustls 0.23.49, `DefaultKxSelector` emits key shares for both the first PQC group
+    // (`X25519MLKEM768`) and the first non-PQC group (`SECP384R1`) in the initial ClientHello,
+    // so fallback to `secp384r1` completes in 1-RTT `(1, 1)` without HelloRetryRequest.
     let mut ring_server_cfg =
         rustls::ServerConfig::builder_with_provider(Arc::clone(&ring_02348_provider))
             .with_safe_default_protocol_versions()
@@ -249,22 +251,20 @@ fn pqc_and_classical_peers_fall_back_cleanly_in_both_directions() {
     let (cf_1a, sf_1a) = complete_tls13_handshake(&mut pqc_client_1a, &mut ring_server);
     assert_eq!(
         (cf_1a, sf_1a),
-        (2, 2),
-        "PQC client -> classical server must traverse HelloRetryRequest"
+        (1, 1),
+        "PQC client -> ring classical server must complete in 1-RTT via companion SECP384R1 key share"
     );
     assert_eq!(
         pqc_client_1a
             .negotiated_key_exchange_group()
             .map(|g| g.name()),
         Some(NamedGroup::secp384r1),
-        "PQC client talking to ring 0.23.48 server must fall back to secp384r1"
+        "PQC client talking to ring 0.23.48+ server must fall back to secp384r1"
     );
 
-    // Direction 1b: Fresh PQC Unison client (X25519MLKEM768 + companion `hybrid_component()`
-    // X25519 key share, uncontaminated by 1a's kx_hint) -> X25519-only server.
-    // Because rustls emits the classical `X25519` component alongside `X25519MLKEM768` in the
-    // initial ClientHello (`ActiveKeyExchange::hybrid_component`), fallback to X25519 completes
-    // in 1-RTT `(1, 1)` without needing a HelloRetryRequest!
+    // Direction 1b: Fresh PQC Unison client ([X25519MLKEM768, SECP384R1] initial key shares)
+    // -> X25519-only server. Neither offered initial key share matches X25519, so the server
+    // emits HelloRetryRequest `(2, 2)` and cleanly negotiates `X25519`.
     let mut x25519_only_provider = rustls::crypto::aws_lc_rs::default_provider();
     x25519_only_provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
     let mut x25519_server_cfg =
@@ -284,8 +284,8 @@ fn pqc_and_classical_peers_fall_back_cleanly_in_both_directions() {
     let (cf_1b, sf_1b) = complete_tls13_handshake(&mut pqc_client_1b, &mut x25519_server);
     assert_eq!(
         (cf_1b, sf_1b),
-        (1, 1),
-        "fresh PQC client -> X25519-only server must complete in 1-RTT via hybrid_component key share"
+        (2, 2),
+        "fresh PQC client -> X25519-only server must traverse HelloRetryRequest"
     );
     assert_eq!(
         pqc_client_1b
@@ -299,7 +299,10 @@ fn pqc_and_classical_peers_fall_back_cleanly_in_both_directions() {
         unreachable!()
     };
 
-    // Direction 2a: X25519-first classical client -> PQC Unison server (1-RTT -> X25519)
+    // Direction 2a: X25519-first classical client ([X25519, SECP256R1, SECP384R1]) -> PQC Unison server.
+    // Since rustls 0.23.49, `NamedGroup::rank()` ranks `secp384r1` (rank 1) above `X25519`/`secp256r1`
+    // (rank 2), so when `secp384r1` is in `supported_groups` alongside an `X25519` initial key share,
+    // the server issues HelloRetryRequest `(2, 2)` to negotiate `secp384r1`.
     let mut roots_2a = rustls::RootCertStore::empty();
     roots_2a.add(ca_certs[0].clone()).unwrap();
     let mut x25519_client_cfg = rustls::ClientConfig::builder_with_provider(x25519_first_provider)
@@ -318,14 +321,14 @@ fn pqc_and_classical_peers_fall_back_cleanly_in_both_directions() {
     let (cf_2a, sf_2a) = complete_tls13_handshake(&mut x25519_client, &mut pqc_server_2a);
     assert_eq!(
         (cf_2a, sf_2a),
-        (1, 1),
-        "X25519 classical client -> PQC server must complete in 1-RTT"
+        (2, 2),
+        "X25519-first client advertising secp384r1 -> PQC server upgrades to secp384r1 via HRR"
     );
     assert_eq!(
         pqc_server_2a
             .negotiated_key_exchange_group()
             .map(|g| g.name()),
-        Some(NamedGroup::X25519)
+        Some(NamedGroup::secp384r1)
     );
 
     // Direction 2b: ring 0.23.48 classical client (secp384r1 key share) -> PQC Unison server (1-RTT -> secp384r1)
