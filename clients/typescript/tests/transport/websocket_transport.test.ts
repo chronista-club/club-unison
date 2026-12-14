@@ -21,6 +21,7 @@ import {
 	MAX_DATAGRAM_SIZE,
 	MAX_DATA_CHUNK,
 	MUX_TAG,
+	CONNECTION_RECV_BUFFER_LIMIT,
 	STREAM_RECV_BUFFER_LIMIT,
 	WEBSOCKET_SUBPROTOCOL,
 	decodeMuxFrame,
@@ -518,5 +519,52 @@ describe("FIN idempotency", () => {
 		await s.writable.close();
 		await s.close();
 		expect(ws.frames().filter((f) => f.type === "fin")).toHaveLength(1);
+	});
+});
+
+describe("connection-wide receive cap", () => {
+	/** 1 MiB 弱の DATA を n 本、 stream `id` へ流す */
+	function flood(ws: FakeWebSocket, id: number, frames: number): void {
+		const chunk = new Uint8Array(1024 * 1024 - 5);
+		for (let i = 0; i < frames; i++) {
+			ws.deliver(encodeStreamFrame(MUX_TAG.DATA, id, chunk));
+		}
+	}
+
+	it("複数 stream に跨って未読が接続上限を超えたら接続ごと閉じる", async () => {
+		const { conn, ws } = await open();
+		const events = collectEvents(conn);
+		// 各 stream は stream 上限未満、 合計は接続上限超え
+		const perStream = Math.floor(STREAM_RECV_BUFFER_LIMIT / (1024 * 1024)) - 1;
+		const streams = Math.ceil(CONNECTION_RECV_BUFFER_LIMIT / (perStream * 1024 * 1024)) + 1;
+		for (let i = 0; i < streams; i++) {
+			ws.deliver(encodeStreamFrame(MUX_TAG.OPEN, i * 2 + 1));
+			flood(ws, i * 2 + 1, perStream);
+		}
+		expect((await events).at(-1)?.type).toBe("error");
+		expect(ws.closeCalls.at(-1)?.code).toBe(4002);
+	});
+
+	it("読んだ分は接続上限の予算に戻る (= 読み続ける限り閉じない)", async () => {
+		const { conn, ws } = await open();
+		ws.deliver(encodeStreamFrame(MUX_TAG.OPEN, 1));
+		const stream = (await conn.acceptBidiStream()) as BidiStream;
+		const reader = stream.readable.getReader();
+		const rounds = Math.ceil(CONNECTION_RECV_BUFFER_LIMIT / (8 * 1024 * 1024)) + 2;
+		for (let r = 0; r < rounds; r++) {
+			flood(ws, 1, 8);
+			for (let i = 0; i < 8; i++) await reader.read();
+		}
+		expect(ws.closeCalls).toHaveLength(0);
+	});
+
+	it("FIN 後も未読は読み切れ、 読み切ってから EOF", async () => {
+		const { conn, ws } = await open();
+		ws.deliver(encodeStreamFrame(MUX_TAG.OPEN, 1));
+		ws.deliver(encodeStreamFrame(MUX_TAG.DATA, 1, new Uint8Array([1])));
+		ws.deliver(encodeStreamFrame(MUX_TAG.DATA, 1, new Uint8Array([2])));
+		ws.deliver(encodeStreamFrame(MUX_TAG.FIN, 1));
+		const stream = (await conn.acceptBidiStream()) as BidiStream;
+		expect(await readAll(stream)).toEqual(new Uint8Array([1, 2]));
 	});
 });

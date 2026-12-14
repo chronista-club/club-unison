@@ -105,7 +105,7 @@ WebSocket (= TCP 1 本) には stream 単位の flow control が無い。 方針
 | `MAX_DATAGRAM_SIZE` | 64 KiB | 送信は `Err`、 受信は破棄 |
 | `MAX_CONCURRENT_PEER_STREAMS` | 1000 | その `STREAM_OPEN` に `STREAM_STOP` + `STREAM_FIN` を返して拒否 (= 相手の write は失敗・read は EOF、 接続は保つ)。 Unison raw QUIC の `max_concurrent_bidi_streams` と同値 |
 | `STREAM_RECV_BUFFER_LIMIT` | 16 MiB / stream | その stream だけ reset (= read がエラー、 相手へ `STREAM_STOP`) |
-| 接続全体の未読受信 (Rust) | 64 MiB | 接続を閉じる |
+| `CONNECTION_RECV_BUFFER_LIMIT` (接続全体の未読受信、 Rust・TS) | 64 MiB | 接続を閉じる (= stream 上限だけでは 1000 本 × 16 MiB まで溜められるため) |
 | 送信キュー (Rust) | 1 MiB | write が待つ (= backpressure)。 datagram は捨てる |
 | 未送出の制御 frame (Rust、 `OPEN` / `FIN` / `STOP`) | 65536 件 | 接続を閉じる (= peer が受信を止めたまま `OPEN` → `FIN` を繰り返す攻撃で応答が溜まり続けない) |
 | `bufferedAmount` (TS) | 1 MiB | write が待つ / datagram は捨てる |
@@ -200,6 +200,9 @@ channel / dispatcher 層は transport の違いを知らない。
 - `BidiStream.close()` は readable / writable が lock 中でも stream を直接終わらせる
   (= `FIN` + EOF 前なら `STOP`)。 channel が reader を握ったまま close しても畳める。
 - 送信の backpressure は `bufferedAmount` を見て待つ (= WebSocket API に drain event が無いので polling)。
+- 受信データは `ReadableStream` の内部キューに溜めず (= highWaterMark 0)、 自前の未読列に
+  持って reader が読みに来た分だけ渡す (= pull)。 未読 byte 数が正確に分かるので、
+  stream 上限・接続上限の判定と、 読んだ分の予算の返却が byte 単位で合う。
 
 ### 5.2 transport の選び方 (`connect()`)
 

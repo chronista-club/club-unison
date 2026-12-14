@@ -55,6 +55,12 @@ export const MAX_CONCURRENT_PEER_STREAMS = 1000;
 /** stream 1 本あたりの未読受信バッファの上限 (= 超えたらその stream を reset) */
 export const STREAM_RECV_BUFFER_LIMIT = 16 * 1024 * 1024;
 
+/**
+ * 接続全体の未読受信バッファの上限 (= 超えたら接続を閉じる、 Rust と同値)。
+ * stream 上限だけだと、 1000 本 × 16 MiB まで溜められてしまう。
+ */
+export const CONNECTION_RECV_BUFFER_LIMIT = 64 * 1024 * 1024;
+
 /** stream 系 frame の header 長 (= tag 1 byte + id 4 byte) */
 const STREAM_HEADER = 5;
 

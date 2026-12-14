@@ -20,6 +20,7 @@ import type {
 } from "./types.js";
 import { isLoopbackHost } from "./web_transport.js";
 import {
+	CONNECTION_RECV_BUFFER_LIMIT,
 	MAX_CONCURRENT_PEER_STREAMS,
 	MAX_DATAGRAM_SIZE,
 	MAX_DATA_CHUNK,
@@ -67,6 +68,12 @@ interface MuxHost {
 	trySendFrame(frame: Uint8Array<ArrayBuffer>): void;
 	waitForDrain(): Promise<void>;
 	release(stream: MuxStream): void;
+	/**
+	 * 接続全体の未読 byte 数を `delta` だけ増減する。 増やした結果が
+	 * `CONNECTION_RECV_BUFFER_LIMIT` を超えたら `MuxProtocolError` を投げる
+	 * (= 受信処理の catch で接続ごと閉じられる)。
+	 */
+	accountReceived(delta: number): void;
 }
 
 /** Mux 上の 1 本の双方向 stream */
@@ -77,6 +84,17 @@ class MuxStream {
 
 	readonly #host: MuxHost;
 	#controller!: ReadableStreamDefaultController<Uint8Array>;
+	/**
+	 * 未読の受信データ。 ReadableStream の内部キューには溜めず (= highWaterMark 0)、
+	 * reader が読みに来た分だけ渡す。 こうすると未読 byte 数を正確に数えられ、
+	 * stream / 接続の上限と、 読んだ分の予算の返却が byte 単位で合う。
+	 */
+	readonly #pending: Uint8Array[] = [];
+	#pendingBytes = 0;
+	/** reader が読みに来ていて、 まだ渡せていない */
+	#pullWaiting = false;
+	/** peer の FIN を受けた (= 未読を渡し切ったら EOF) */
+	#finReceived = false;
 	/** 受信側が終わった (= FIN 受信 / 自分で停止 / reset / 接続断) */
 	#recvDone = false;
 	/** 送信側が終わった (= FIN 送信 / peer の STOP / 接続断) */
@@ -93,13 +111,16 @@ class MuxStream {
 				start: (controller) => {
 					this.#controller = controller;
 				},
-				cancel: () => this.stopReceiving(),
+				pull: () => {
+					this.#pullWaiting = true;
+					this.#deliver();
+				},
+				cancel: () => {
+					this.#discardPending();
+					this.stopReceiving();
+				},
 			},
-			// 未読 byte 数で desiredSize を測る (= 上限超過の検出に使う)
-			{
-				highWaterMark: STREAM_RECV_BUFFER_LIMIT,
-				size: (chunk) => chunk.byteLength,
-			},
+			{ highWaterMark: 0 },
 		);
 		const writable = new WritableStream<Uint8Array>({
 			write: (chunk) => this.#write(chunk),
@@ -164,6 +185,7 @@ class MuxStream {
 	stopReceiving(): void {
 		if (this.#recvDone) return;
 		this.#recvDone = true;
+		this.#discardPending();
 		if (this.#host.closedError === undefined) {
 			this.#host.trySendFrame(encodeStreamFrame(MUX_TAG.STOP, this.id));
 		}
@@ -181,10 +203,10 @@ class MuxStream {
 
 	onData(payload: Uint8Array): void {
 		if (this.#recvDone || payload.byteLength === 0) return;
-		this.#controller.enqueue(payload);
-		if ((this.#controller.desiredSize ?? 0) < 0) {
+		if (this.#pendingBytes + payload.byteLength > STREAM_RECV_BUFFER_LIMIT) {
 			// 読まれないまま上限を超えた: この stream だけを reset する
 			this.#recvDone = true;
+			this.#discardPending();
 			this.#controller.error(
 				new Error(
 					`websocket mux stream ${this.id} reset: receive buffer limit exceeded`,
@@ -192,14 +214,45 @@ class MuxStream {
 			);
 			this.#host.trySendFrame(encodeStreamFrame(MUX_TAG.STOP, this.id));
 			this.#releaseIfDone();
+			return;
 		}
+		this.#pending.push(payload);
+		this.#pendingBytes += payload.byteLength;
+		// 接続上限を超えたらここで throw → 受信処理が接続ごと閉じる
+		this.#host.accountReceived(payload.byteLength);
+		this.#deliver();
 	}
 
 	onFin(): void {
 		if (this.#recvDone) return;
 		this.#recvDone = true;
-		this.#controller.close();
+		this.#finReceived = true;
+		this.#deliver();
 		this.#releaseIfDone();
+	}
+
+	/** reader が待っていれば、 未読の先頭 1 件 (無ければ FIN 後の EOF) を渡す */
+	#deliver(): void {
+		if (!this.#pullWaiting) return;
+		const chunk = this.#pending.shift();
+		if (chunk !== undefined) {
+			this.#pullWaiting = false;
+			this.#pendingBytes -= chunk.byteLength;
+			this.#host.accountReceived(-chunk.byteLength);
+			this.#controller.enqueue(chunk);
+			return;
+		}
+		if (this.#finReceived) {
+			this.#pullWaiting = false;
+			this.#controller.close();
+		}
+	}
+
+	/** 未読を捨て、 接続全体の予算へ返す */
+	#discardPending(): void {
+		if (this.#pendingBytes > 0) this.#host.accountReceived(-this.#pendingBytes);
+		this.#pending.length = 0;
+		this.#pendingBytes = 0;
 	}
 
 	onStop(): void {
@@ -212,6 +265,7 @@ class MuxStream {
 		this.#sendDone = true;
 		if (this.#recvDone) return;
 		this.#recvDone = true;
+		this.#discardPending();
 		this.#controller.error(error);
 	}
 
@@ -231,6 +285,8 @@ export class WebSocketConnection implements Connection, MuxHost {
 	/** server が次に開いてよい最小の id (= 奇数、 単調増加の検査用) */
 	#nextPeerId = 1;
 	#peerStreams = 0;
+	/** 全 stream の未読受信 byte 数 (= `CONNECTION_RECV_BUFFER_LIMIT` で打ち切る) */
+	#receivedUnread = 0;
 	readonly #incoming = new AsyncQueue<BidiStream>();
 	readonly #datagrams = new AsyncQueue<Uint8Array>();
 	readonly #eventSinks = new Set<(e: ConnectionEvent) => void>();
@@ -298,6 +354,16 @@ export class WebSocketConnection implements Connection, MuxHost {
 		while (this.#ws.bufferedAmount > SEND_HIGH_WATER_MARK) {
 			if (this.#closedError !== undefined) throw this.#closedError;
 			await new Promise((resolve) => setTimeout(resolve, DRAIN_POLL_MS));
+		}
+	}
+
+	/** @internal */
+	accountReceived(delta: number): void {
+		this.#receivedUnread += delta;
+		if (delta > 0 && this.#receivedUnread > CONNECTION_RECV_BUFFER_LIMIT) {
+			throw new MuxProtocolError(
+				`connection receive buffer exceeded ${CONNECTION_RECV_BUFFER_LIMIT} bytes`,
+			);
 		}
 	}
 
