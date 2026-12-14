@@ -347,7 +347,7 @@ describe("streams", () => {
 		await expect(readAll(s)).rejects.toThrow(/receive buffer/);
 	});
 
-	it("同時開設上限を超えた server stream は STOP で拒否し、 接続は保つ", async () => {
+	it("同時開設上限を超えた server stream は STOP + FIN で拒否し、 接続は保つ", async () => {
 		const { conn, ws } = await open();
 		for (let i = 0; i < MAX_CONCURRENT_PEER_STREAMS; i++) {
 			ws.deliver(encodeStreamFrame(MUX_TAG.OPEN, i * 2 + 1));

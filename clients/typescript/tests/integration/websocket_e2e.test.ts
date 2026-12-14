@@ -4,7 +4,7 @@
  * 構成:
  * 1. Rust の `websocket_echo_server` example を子プロセスとして spawn し、 stdout の
  *    `READY addr=ws://…` 行を待つ。
- * 2. Node 標準の `WebSocket` (= Node 22+) で SDK の `connect()` を呼ぶ。
+ * 2. Node 標準の `WebSocket` (= package の engines は Node 26+) で SDK の `connect()` を呼ぶ。
  *    polyfill は要らない。
  * 3. identity / `unison.auth` / 並行 RPC / server push / datagram / 切断 /
  *    `https://` からの自動フォールバックを検証する。

@@ -136,6 +136,21 @@ const MAX_QUEUED_CONTROL_FRAMES: usize = 64 * 1024;
 /// WebTransport / raw QUIC の keepalive 10s・idle 60s と同じ桁で、 無通信
 /// 30s 後から 10s 間隔で probe する (= 応答の無い peer は約 1 分で切れる)。
 const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
+#[cfg_attr(
+    not(any(
+        target_os = "android",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "fuchsia",
+        target_os = "illumos",
+        target_os = "ios",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "netbsd",
+        target_os = "windows",
+    )),
+    allow(dead_code)
+)]
 const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// peer が受信 accept 待ちに積める datagram 数 (= 溢れた分は破棄)。
@@ -1295,9 +1310,22 @@ async fn serve_tcp(
 ) -> Result<()> {
     let _ = tcp.set_nodelay(true);
     // 半開き TCP (= NAT の消失 / 端末の離脱で FIN が来ない) を放置しない。
-    let keepalive = socket2::TcpKeepalive::new()
-        .with_time(TCP_KEEPALIVE_IDLE)
-        .with_interval(TCP_KEEPALIVE_INTERVAL);
+    let keepalive = socket2::TcpKeepalive::new().with_time(TCP_KEEPALIVE_IDLE);
+    // probe 間隔を設定できない OS (= OpenBSD 等) では OS 既定の間隔に任せる
+    // (= socket2 の `with_interval` と同じ cfg)。
+    #[cfg(any(
+        target_os = "android",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "fuchsia",
+        target_os = "illumos",
+        target_os = "ios",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "netbsd",
+        target_os = "windows",
+    ))]
+    let keepalive = keepalive.with_interval(TCP_KEEPALIVE_INTERVAL);
     if let Err(e) = socket2::SockRef::from(&tcp).set_tcp_keepalive(&keepalive) {
         debug!(%remote, "failed to enable TCP keepalive: {e}");
     }

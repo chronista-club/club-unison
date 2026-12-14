@@ -73,8 +73,10 @@ RFC 9000 の偶奇に倣う。
 | 受信バッファ超過 (§3) | `STREAM_STOP` | read がエラー | 以後の write が失敗 |
 | 同時開設上限を超えた `STREAM_OPEN` を拒否 (§3) | `STREAM_STOP` + `STREAM_FIN` | (表に載せない) | write が失敗、 read が EOF |
 
-`stop()` / `close()` で受信をやめた後の read は、 Rust・TS とも EOF ではなく
-エラーを返す (= 未読を破棄したことを EOF と区別できる)。
+`STREAM_FIN` を受け取る前に `stop()` / `close()` で受信をやめた場合、 その後の read は
+Rust・TS とも EOF ではなくエラーを返す (= 未読を破棄したことを EOF と区別できる)。
+`STREAM_FIN` を受け取った後に止めた場合は、 Rust は未読を破棄してエラー、 TS は
+既に終端済みの readable に残った未読をそのまま読み切れる (= どちらも peer へは何も送らない)。
 
 両方向とも終わった stream は表から消える。 その後に届いた frame (= 遅着) は捨てる。
 
@@ -194,7 +196,7 @@ u16 code は空間も違う)。 送信キューを吐いてから `Sink::close` 
 `WebSocketConnection` が `Connection` を実装する (= `WebTransportConnection` と同じ面)。
 channel / dispatcher 層は transport の違いを知らない。
 
-- `globalThis.WebSocket` (browser / Node 22+) を `binaryType = "arraybuffer"` で使う。
+- `globalThis.WebSocket` (browser / Node。 package の engines は Node 26+、 global WebSocket 自体は Node 22 から) を `binaryType = "arraybuffer"` で使う。
 - `BidiStream.close()` は readable / writable が lock 中でも stream を直接終わらせる
   (= `FIN` + EOF 前なら `STOP`)。 channel が reader を握ったまま close しても畳める。
 - 送信の backpressure は `bufferedAmount` を見て待つ (= WebSocket API に drain event が無いので polling)。

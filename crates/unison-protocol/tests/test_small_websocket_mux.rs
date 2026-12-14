@@ -467,7 +467,7 @@ async fn transport_error_terminates_pending_reads() {
     assert_connection_torn_down(&conn, &mut peer).await;
 }
 
-/// 上限を超えて開かれた peer stream は STOP で拒否され、 接続は生き続ける。
+/// 上限を超えて開かれた peer stream は STOP + FIN で拒否され、 接続は生き続ける。
 #[tokio::test]
 async fn peer_streams_beyond_concurrency_limit_are_stopped() {
     let (conn, mut peer) = raw_peer(MuxRole::Server);
