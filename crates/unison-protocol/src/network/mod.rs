@@ -42,6 +42,7 @@ pub mod stream;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod trust;
+pub mod websocket;
 pub mod webtransport;
 
 pub use auth::{AUTH_CHANNEL_NAME, AUTHENTICATE_METHOD, AuthResult, AuthenticateRequest, Verifier};
@@ -67,6 +68,7 @@ pub use server::{
 };
 pub use stream::{TypedFrame, UnisonStream};
 pub use trust::TrustAnchors;
+pub use websocket::{MuxRole, WebSocketMuxConn, WebSocketServer};
 pub use webtransport::WebTransportServer;
 
 #[cfg(not(any(feature = "ring", feature = "aws-lc-rs")))]

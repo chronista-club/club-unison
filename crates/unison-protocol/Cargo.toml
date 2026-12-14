@@ -66,6 +66,9 @@ time.workspace = true
 # WebTransport (= QUIC + HTTP/3) — ブラウザ ingress 用 (Phase 6a)
 wtransport.workspace = true
 
+# WebSocket Mux ingress (= WebTransport 非対応ブラウザ / UDP 遮断環境向け)
+tokio-tungstenite.workspace = true
+
 # Error handling
 thiserror.workspace = true
 anyhow.workspace = true
@@ -98,6 +101,8 @@ tokio-test.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 criterion.workspace = true
 hdrhistogram.workspace = true
+# test_small_websocket_mux: in-memory の Stream / Sink ペアで mux を駆動する
+futures-channel.workspace = true
 
 [[bench]]
 name = "quic_performance"

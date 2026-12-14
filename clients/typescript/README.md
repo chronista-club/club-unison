@@ -151,12 +151,12 @@ npm run typecheck      # tsc --noEmit (= type safety verification)
 
 | Component | Required |
 |---|---|
-| Browser | Chromium-based 95+ (= WebTransport native) |
+| Browser | Chromium-based 95+ (= WebTransport native)。 WebTransport の無い browser (= iOS Safari 等) は WebSocket Mux 経由 |
 | Node.js | 20+ (= ESM + modern features) |
 | TypeScript | 5.7+ (= consumer's tsconfig.json target) |
 | Rust server | `club-unison` major.minor 一致 |
 
-Safari / Firefox WebTransport support: tracked in v1.x roadmap, polyfill via WebSocket fallback is deferred to caller demand.
+Browsers without WebTransport (Safari / iOS Safari, Firefox without the flag) and UDP-blocking networks can connect through the **WebSocket Mux** transport: pass `ws://` / `wss://` as `url`, or keep `https://` and add `fallbackWebsocketUrl` so `connect()` falls back automatically. See `guides/typescript-sdk.md` §2.
 
 ## License
 

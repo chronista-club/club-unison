@@ -244,7 +244,7 @@ jobs:
   # ===========================================
   # クロス言語 E2E（TS SDK ↔ Rust server）
   # ===========================================
-  # npm test は webtransport_echo_server 例を `cargo run` で spawn するため、
+  # npm test は webtransport_echo_server / websocket_echo_server 例を `cargo run` で spawn するため、
   # Rust toolchain + ビルド済み workspace が必須。
   # E2E 実行前に example を明示ビルドし、cold build による timeout を回避する。
   cross-lang-e2e:
@@ -278,15 +278,15 @@ jobs:
           cache-dependency-path: clients/typescript/package-lock.json
 
       # E2E の `cargo run --example` が cold build にならないよう事前ビルド。
-      - name: Build Rust workspace + echo server example
-        run: cargo build --workspace --example webtransport_echo_server -p club-unison
+      - name: Build Rust workspace + echo server examples
+        run: cargo build --workspace -p club-unison --example webtransport_echo_server --example websocket_echo_server
 
       - name: Install TS dependencies
         working-directory: clients/typescript
         run: npm ci
 
-      # webtransport_e2e.test.ts を含む全 TS テストを実行。
-      # E2E は build 済み example を spawn して実 WebTransport ラウンドトリップを行う。
+      # webtransport_e2e / websocket_e2e を含む全 TS テストを実行。
+      # E2E は build 済み example を spawn して実 WebTransport / WebSocket ラウンドトリップを行う。
       - name: Run TS test suite (incl. cross-lang E2E)
         working-directory: clients/typescript
         run: npm test

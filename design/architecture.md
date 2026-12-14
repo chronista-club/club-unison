@@ -57,6 +57,7 @@ Swift build+test を回す。
 | シリアライゼーション | serde, serde_json (JSON codec)、 buffa (wire、 protobuf) |
 | QUIC / TLS | quinn 0.11, rustls 0.23 (既定 aws-lc-rs / post-quantum `X25519MLKEM768`、`ring` も選択可), rcgen (自己署名 / mesh CA, 既定 P-384), webpki-roots |
 | WebTransport | wtransport 0.7 (ブラウザ ingress) |
+| WebSocket Mux | tokio-tungstenite 0.30 (WebTransport 非対応ブラウザ / UDP 遮断環境の ingress) |
 | 圧縮 | zstd |
 | 非同期ランタイム | tokio |
 | KDL パース | club-kdl (derive)。 `kdl` crate は unison-cli の schema-diff だけが使う |
@@ -96,6 +97,7 @@ crates/unison-protocol/src/
 | `mod.rs` | `NetworkError` / `ErrorCategory`、 `ProtocolMessage` / `MessageType`、 `UNISON_ALPN`、 re-export |
 | `conn.rs` / `conn_quinn.rs` | `UnisonConn` / `UnisonSend` / `UnisonRecv` trait (transport 抽象) と quinn 実装 |
 | `webtransport.rs` | wtransport 実装 + `WebTransportServer` (ブラウザ ingress) |
+| `websocket.rs` | WebSocket Mux: `WebSocketMuxConn` (HTTP フレームワーク非依存) + `WebSocketServer` (tokio-tungstenite、 WebTransport が使えない環境の ingress、 design/websocket-mux.md) |
 | `frame.rs` | typed frame の wire I/O (`[u32 len][u8 tag][payload]`)、 `__channel_ack` |
 | `stream.rs` | `UnisonStream` (transport 非依存の双方向 stream、 handler に渡る型)、 `TypedFrame` |
 | `channel.rs` | `UnisonChannel<C>` (request / event / raw、 recv loop、 pending map) |

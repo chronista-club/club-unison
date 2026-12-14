@@ -31,12 +31,16 @@ rustls = { version = "0.23.49", default-features = false, features = ["std"] }
 # 復元する (Issuer::from_ca_cert_pem) のに必要。
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "x509-parser"] }
 webpki-roots = "1.0"
-futures-util = "0.3"
+futures-util = { version = "0.3", features = ["sink"] }
 # 自己署名 cert の validity 期間設定用 (rcgen の date 型に合わせる)
 time = "0.3"
 
 # WebTransport (= QUIC + HTTP/3) — ブラウザ ingress 用 (Phase 6a)
 wtransport = { version = "0.7", default-features = false, features = ["self-signed"] }
+
+# WebSocket Mux — WebTransport 非対応ブラウザ / UDP 遮断環境向けの TCP ingress。
+# TLS は前段 (Caddy / axum 側) で終端する想定なので TLS feature は入れない。
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 
 # Error handling
 thiserror = "2.0"
@@ -77,6 +81,7 @@ pretty_assertions = "1.4"
 tokio-test = "0.4"
 criterion = { version = "0.8", features = ["async_tokio", "html_reports"] }
 hdrhistogram = "7.6"
+futures-channel = { version = "0.3", features = ["sink"] }
 
 [profile.dev]
 split-debuginfo = "unpacked"

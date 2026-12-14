@@ -16,8 +16,20 @@ import type {
   TrustMode,
 } from "./types.js";
 
-/** skip-verify (= cert pinning) を許可する loopback host */
+/** skip-verify (= cert pinning) / 平文 ws:// を許可する loopback host */
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1"]);
+
+/**
+ * `URL.hostname` が loopback か。
+ *
+ * `URL.hostname` は IPv6 を角括弧付きで返す (= `[::1]`) が LOOPBACK_HOSTS は
+ * 括弧なし (= `::1`) で保持するため、 比較前に外側の角括弧を剥がして正規化する。
+ *
+ * @internal transport 間で共有する判定 (= public API ではない)。
+ */
+export function isLoopbackHost(hostname: string): boolean {
+  return LOOPBACK_HOSTS.has(hostname.replace(/^\[|\]$/g, ""));
+}
 
 /**
  * cert pinning は loopback host にのみ許可する hard gate。
@@ -37,10 +49,7 @@ export function enforceTrustGate(
   } catch {
     throw new Error(`invalid connection URL: ${url}`);
   }
-  // URL.hostname は IPv6 を角括弧付きで返す (= `[::1]`) が LOOPBACK_HOSTS は
-  // 括弧なし (= `::1`) で保持するため、 比較前に外側の角括弧を剥がして正規化。
-  const normalizedHost = host.replace(/^\[|\]$/g, "");
-  if (!LOOPBACK_HOSTS.has(normalizedHost)) {
+  if (!isLoopbackHost(host)) {
     throw new Error(
       `cert pinning (skip-verify) is restricted to localhost; got host "${host}"`,
     );
@@ -153,6 +162,12 @@ export class WebTransportConnection implements Connection {
     }
     // 接続中: connected を 1 件、 続いて終端 event 1 件を流す
     yield { type: "connected", remoteAddr: this.#url };
+    // yield から再開までの間に終端していれば sink を待たずに返す
+    // (= 終端の通知は登録済み sink にしか届かないので、 ここで拾わないと永久に待つ)。
+    if (this.#terminal !== undefined) {
+      yield this.#terminal;
+      return;
+    }
     const event = await new Promise<ConnectionEvent>((resolve) => {
       this.#eventSinks.add(resolve);
     });

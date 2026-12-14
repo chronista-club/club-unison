@@ -59,9 +59,10 @@ cargo clippy --all-targets --workspace -- -D warnings
 | 層 | 意味 | `#[ignore]` | ファイル名 |
 |----|------|------------|-----------|
 | `small` | 実 I/O なし。 parser / wire / in-memory の handler | なし (常時実行) | `test_small_*.rs` |
-| `medium` | 実 QUIC connection を localhost で張る | あり | `test_medium_*.rs` |
+| `medium` | 実 QUIC / WebSocket (TCP) connection を localhost で張る | あり | `test_medium_*.rs` |
 
-Medium は `#[ignore = "Medium: 実 QUIC runtime が要る"]` で理由を揃える。 例外は
+Medium は `#[ignore = "Medium: 実 QUIC runtime が要る"]` で理由を揃える
+(WebSocket は `"Medium: 実 WebSocket (TCP) runtime が要る"`)。 例外は
 `test_medium_accept_resilience.rs` と `test_medium_alpn_enforcement.rs` で、
 過去に実害を出したバグの回帰テストなので `#[ignore]` を付けず常時走らせる
 (= handshake だけで完結し数百 ms で終わるため)。

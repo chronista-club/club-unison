@@ -490,6 +490,23 @@ impl ProtocolServer {
         handlers.get(name).cloned()
     }
 
+    /// 確立済みの接続 1 本を、 接続が終わるまで捌く。
+    ///
+    /// raw QUIC / WebTransport の ingress が内部で行っているのと同じ処理
+    /// (= identity handshake → channel routing → datagram handler) を、 任意の
+    /// [`UnisonConn`](super::conn::UnisonConn) に対して行う。 axum 等の既存 HTTP
+    /// ルーターで WebSocket を upgrade し、
+    /// [`WebSocketMuxConn`](super::websocket::WebSocketMuxConn) を渡す用途を想定する。
+    pub async fn serve_connection(
+        self: &Arc<Self>,
+        conn: Arc<dyn super::conn::UnisonConn>,
+    ) -> Result<(), NetworkError> {
+        let ctx = Arc::new(super::context::ConnectionContext::new());
+        super::dispatch::handle_connection(conn, Arc::clone(self), ctx)
+            .await
+            .map_err(|e| NetworkError::Connection(format!("{e:#}")))
+    }
+
     /// 待ち受けの設定を組み立てる ([`ServerListener`])。
     ///
     /// 起動方法 (block / background) と TLS 証明書の指定を 1 本の builder に集約する。

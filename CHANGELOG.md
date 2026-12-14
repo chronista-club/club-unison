@@ -6,6 +6,16 @@
 このプロジェクトは [セマンティックバージョニング](https://semver.org/lang/ja/) に準拠しています。
 ## [Unreleased]
 
+### Added
+
+- **WebSocket Mux トランスポート** — WebTransport を持たないブラウザ（iOS Safari 等）や UDP を遮断する network でも Unison 1 本で双方向通信できるよう、1 本の WebSocket に双方向 stream と datagram を多重化する経路を追加（wire 仕様と上限は `design/websocket-mux.md`、subprotocol `unison-mux.v1`）。
+  - Rust: HTTP フレームワーク非依存の `WebSocketMuxConn`（axum 等へ相乗り可能）、任意の `UnisonConn` を捌く `ProtocolServer::serve_connection`、`tokio-tungstenite` によるスタンドアロン `WebSocketServer`、E2E 用 `websocket_echo_server` example。
+  - TypeScript SDK: `WebSocketTransport` / `WebSocketConnection`。`connect()` は `ws://` / `wss://` を直接受け、`https://` + `fallbackWebsocketUrl` 指定時は WebTransport が無い / 確立失敗 / `webTransportTimeoutMs`（既定 3000ms）超過で WebSocket へ自動フォールバックする（確立後の認証拒否はフォールバックしない）。`TransportFallbackError` / `WebSocketUnsupportedError` / `MuxProtocolError` を追加。
+
+### Fixed
+
+- TS SDK: `WebTransportConnection.events()` で `connected` を受け取った直後に接続が閉じると、終端 event が届かず購読が永久に待つ競合を修正。
+
 ### Changed
 
 - Ruby native extension を `club-unison 2.5.0` に上げ、依存の floor も 2.5.0 に更新（`ring` 依存を外し `aws-lc-rs` / `X25519MLKEM768` + `rustls 0.23.48` へ統一）。

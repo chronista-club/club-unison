@@ -87,20 +87,69 @@ const EchoMeta = {
 import { connect } from "@chronista-club/unison-client";
 
 const client = await connect({
-  url: "https://host:port",       // WebTransport は https-only
+  url: "https://host:port",       // https:// → WebTransport
   trust: "system",                // または { certHash: "<64 hex>" }
   awaitIdentity: true,            // default、identity handshake を待つ
 });
 ```
 
+### transport の選び方 — WebTransport と WebSocket Mux
+
+`url` の scheme で transport が決まる。
+
+| `url` | transport |
+|---|---|
+| `https://` | WebTransport (= QUIC + HTTP/3) |
+| `ws://` / `wss://` | WebSocket Mux (= TCP 上の WebSocket 1 本に stream + datagram を多重化) |
+
+iOS Safari のように WebTransport を持たないブラウザや、 UDP を遮断する Wi-Fi
+でも動かしたい場合は `fallbackWebsocketUrl` を渡す:
+
+```typescript
+const client = await connect({
+  url: "https://hub.example.com:4433",            // まず WebTransport
+  fallbackWebsocketUrl: "wss://hub.example.com/unison", // だめなら WebSocket Mux
+  credential,                                      // どちらの経路でも同じく認証
+});
+```
+
+次のどれかで WebSocket Mux へ自動で落ちる:
+
+- 実行環境に `WebTransport` が無い
+- WebTransport の確立に失敗した
+- `webTransportTimeoutMs`（既定 3000ms）内に確立しなかった（= UDP 遮断で QUIC handshake が返らない）
+
+確立した **後** の失敗はフォールバックしない。 たとえば `credential` が拒否された
+（`unison.auth` が `ok=false`）ら、 WebSocket を試さずにそのまま throw する
+（= 経路の問題ではなく設定 / 権限の問題なので）。 両方の経路が失敗したら
+`TransportFallbackError`（`webTransportError` / `webSocketError` を保持）が投げられる。
+
+WebSocket Mux を直接使うなら `url` に `ws://` / `wss://` を渡すだけでよい:
+
+```typescript
+const client = await connect({ url: "wss://hub.example.com/unison" });
+```
+
+注意:
+
+- 平文 `ws://` は **loopback 限定**（`localhost` / `127.0.0.1` / `[::1]`）。
+  credential を平文でネットワークに流さないため。 本番は `wss://`。
+- `trust: { certHash }` は WebSocket には効かない（ブラウザの WebSocket API に
+  cert pinning が無い）。 `wss://` は常にシステム CA で検証される。
+- server 側は `WebSocketServer`（スタンドアロン）か、 axum 等へ相乗りした
+  `WebSocketMuxConn` + `ProtocolServer::serve_connection` で受ける
+  （[`design/websocket-mux.md`](../design/websocket-mux.md) §4）。
+
 ### `UnisonConnectOptions`
 
 | フィールド | 型 | default | 説明 |
 |---|---|---|---|
-| `url` | `string` | — | 接続先 URL（https-only） |
+| `url` | `string` | — | 接続先 URL（`https://` → WebTransport、`ws://` / `wss://` → WebSocket Mux） |
 | `trust` | `TrustMode` | `"system"` | TLS trust policy |
 | `signal` | `AbortSignal` | — | 接続の kill-switch |
-| `transport` | `Transport` | WebTransport | 通常は省略。test で mock を注入 |
+| `transport` | `Transport` | `url` の scheme で選ぶ | 通常は省略。指定するとフォールバックしない。test で mock を注入 |
+| `fallbackWebsocketUrl` | `string` | — | `https://` で WebTransport が使えないときの WebSocket Mux 接続先（`ws://` / `wss://`） |
+| `webTransportTimeoutMs` | `number` | `3000` | `fallbackWebsocketUrl` 指定時、WebTransport の確立を待つ上限 |
 | `codec` | `Codec` | `JsonCodec` | 全 channel 共有 payload codec |
 | `awaitIdentity` | `boolean` | `true` | identity handshake を待つか |
 | `identityTimeoutMs` | `number` | `5000` | identity handshake の timeout |
@@ -115,7 +164,7 @@ type TrustMode =
 ```
 
 cert pinning は **loopback host 限定**（`localhost` / `127.0.0.1` / `[::1]`）。
-非 loopback への pinning は例外を投げる。
+非 loopback への pinning は例外を投げる。 WebSocket Mux には効かない（上記）。
 
 ---
 
@@ -290,7 +339,7 @@ type ErrorCategory = "transport" | "protocol" | "application" | "resource";
 
 | 値 | 層 |
 |---|---|
-| `transport` | QUIC / TLS / DNS |
+| `transport` | QUIC / TLS / DNS / WebSocket |
 | `protocol` | 不正パケット / スキーマ不整合 / channel 状態 |
 | `application` | caller / handler が返したエラー |
 | `resource` | quota / rate-limit / timeout |
@@ -315,9 +364,10 @@ SDK は Rust サーバと互換な wire format の encode/decode 関数も公開
 
 | カテゴリ | シンボル |
 |---|---|
-| Top-level | `connect`, `UnisonClient`, `UnisonConnectOptions`, `VERSION` |
+| Top-level | `connect`, `UnisonClient`, `UnisonConnectOptions`, `DEFAULT_WEBTRANSPORT_TIMEOUT_MS`, `VERSION` |
 | Channel 型 | `ChannelMeta`, `DatagramChannelMeta`, `UnisonChannel`, `DatagramChannel`, `EventType`, `RequestType`, `ResponseType`, `ChannelPayload` |
-| Transport | `Transport`, `Connection`, `ConnectOptions`, `ConnectionEvent`, `TrustMode`, `BidiStream` |
+| Transport | `Transport`, `Connection`, `ConnectOptions`, `ConnectionEvent`, `TrustMode`, `BidiStream`, `WebTransportClient`, `WebSocketTransport`, `WebSocketConnection`, `connectWebSocket`, `WEBSOCKET_SUBPROTOCOL` |
+| Transport error | `UnisonTransportError`, `WebTransportUnsupportedError`, `WebSocketUnsupportedError`, `TransportFallbackError`, `MuxProtocolError` |
 | Codec | `Codec`, `CodecFormat`, `JsonCodec`, `ProtoCodec`, `CodecError` |
 | Error | `ErrorCategory`, `ERROR_CATEGORIES` |
 | Identity | `ServerIdentity`, `ChannelInfo`, `ChannelStatus`, `ChannelDirection` |
@@ -343,4 +393,4 @@ TS は `ChannelMeta` の `as const` literal narrowing で、Rust の turbofish
 
 ---
 
-**最終更新**: 2026-11-04（SDK 1.2.0）
+**最終更新**: 2026-12-14（WebSocket Mux と自動フォールバック）
