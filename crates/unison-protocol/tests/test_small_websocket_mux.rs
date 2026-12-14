@@ -262,7 +262,9 @@ async fn concurrent_bi_streams_do_not_interleave() {
         let client = Arc::clone(&client);
         tasks.push(tokio::spawn(async move {
             let (mut send, mut recv) = client.open_bi().await.unwrap();
-            let body: Vec<u8> = format!("stream-{i}-").repeat(1000).into_bytes();
+            // chunk (64 KiB) を跨ぐ大きさにして、 stream 間で frame が交互に
+            // 並んでも正しく組み直せることを見る。
+            let body: Vec<u8> = format!("stream-{i:02}-").repeat(20_000).into_bytes();
             send.write_all(&body).await.unwrap();
             send.finish().await.unwrap();
             let mut got = Vec::new();
@@ -475,7 +477,9 @@ async fn peer_streams_beyond_concurrency_limit_are_stopped() {
     }
     let over = limit * 2;
     peer.send(frame(TAG_OPEN, over, &[]));
+    // STOP で相手の write を止め、 FIN で相手の read を解く。
     assert_eq!(peer.next().await.unwrap(), frame(TAG_STOP, over, &[]));
+    assert_eq!(peer.next().await.unwrap(), frame(TAG_FIN, over, &[]));
 
     // 拒否後も接続は健全: 既存 stream は accept できる。
     let (_send, _recv) = within(conn.accept_bi()).await.unwrap();
@@ -595,4 +599,116 @@ mod serve_connection {
         within(serving).await.unwrap().unwrap();
         assert_eq!(server.active_connection_count().await, 0);
     }
+}
+
+/// 上限超過で拒否された側 (= 開いた側) の read は EOF で解け、 write は失敗する
+/// (= 接続終了まで待たされない)。
+#[tokio::test]
+async fn opener_of_refused_stream_sees_eof_and_write_failure() {
+    let (client, _server) = mux_pair();
+    let mut kept = Vec::new();
+    for _ in 0..MAX_CONCURRENT_PEER_STREAMS {
+        kept.push(within(client.open_bi()).await.unwrap());
+    }
+    let (mut send, mut recv) = within(client.open_bi()).await.unwrap();
+
+    let mut buf = Vec::new();
+    within(recv.read_to_end(&mut buf)).await.unwrap();
+    assert!(buf.is_empty());
+
+    within(async {
+        loop {
+            match send.write_all(b"x").await {
+                Ok(()) => tokio::time::sleep(Duration::from_millis(5)).await,
+                Err(e) => {
+                    assert_eq!(e.kind(), io::ErrorKind::BrokenPipe);
+                    break;
+                }
+            }
+        }
+    })
+    .await;
+}
+
+/// finish は冪等: 2 回 finish して drop しても FIN は 1 つだけ。
+#[tokio::test]
+async fn finish_is_idempotent_and_sends_a_single_fin() {
+    let (conn, mut peer) = raw_peer(MuxRole::Client);
+    let (mut send, _recv) = within(conn.open_bi()).await.unwrap();
+    send.finish().await.unwrap();
+    send.finish().await.unwrap();
+    drop(send);
+    conn.send_datagram(Bytes::from_static(b"marker")).unwrap();
+
+    assert_eq!(peer.next().await.unwrap(), frame(TAG_OPEN, 0, &[]));
+    assert_eq!(peer.next().await.unwrap(), frame(TAG_FIN, 0, &[]));
+    assert_eq!(parse(&peer.next().await.unwrap()).0, TAG_DATAGRAM);
+}
+
+/// 受信を止めた peer が `OPEN` → `FIN` を繰り返しても、 応答の制御 frame を
+/// 無制限に溜めず接続を閉じる。
+#[tokio::test]
+async fn peer_that_never_reads_cannot_grow_control_queue_without_bound() {
+    // 容量 0 の sink = 相手が一切読まない WebSocket。
+    let (to_mux, incoming) = mpsc::unbounded::<Result<Bytes, io::Error>>();
+    let (outgoing, _never_read) = mpsc::channel::<Bytes>(0);
+    let conn = Arc::new(WebSocketMuxConn::new(
+        incoming,
+        outgoing,
+        addr(),
+        MuxRole::Server,
+    ));
+
+    // dispatch と同じく accept した stream をすぐ手放す (= drop で FIN が積まれる)。
+    let acceptor = {
+        let conn = Arc::clone(&conn);
+        tokio::spawn(async move { while conn.accept_bi().await.is_ok() {} })
+    };
+
+    let flood = tokio::spawn(async move {
+        let mut id = 0u32;
+        loop {
+            if to_mux.unbounded_send(Ok(frame(TAG_OPEN, id, &[]))).is_err()
+                || to_mux.unbounded_send(Ok(frame(TAG_FIN, id, &[]))).is_err()
+            {
+                break;
+            }
+            id += 2;
+            if id.is_multiple_of(512) {
+                tokio::task::yield_now().await;
+            }
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(30), acceptor)
+        .await
+        .expect("読まない peer の接続が閉じられない (制御 frame が溜まり続けている)")
+        .unwrap();
+    flood.await.unwrap();
+}
+
+/// 受信の計上と読み出しが別 thread で競合しても panic しない
+/// (= 計上は読み手から見える前に済ませる)。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_receive_and_read_do_not_underflow_accounting() {
+    let (conn, peer) = raw_peer(MuxRole::Server);
+    peer.send(frame(TAG_OPEN, 0, &[]));
+    let (_send, mut recv) = within(conn.accept_bi()).await.unwrap();
+
+    const FRAMES: usize = 50_000;
+    let reader = tokio::spawn(async move {
+        let mut total = 0usize;
+        let mut buf = [0u8; 1];
+        loop {
+            match recv.read(&mut buf).await.unwrap() {
+                0 => return total,
+                n => total += n,
+            }
+        }
+    });
+    for _ in 0..FRAMES {
+        peer.send(frame(TAG_DATA, 0, b"z"));
+    }
+    peer.send(frame(TAG_FIN, 0, &[]));
+    assert_eq!(within(reader).await.unwrap(), FRAMES);
 }

@@ -155,7 +155,12 @@ class MuxStream {
 		this.#releaseIfDone();
 	}
 
-	/** 受信をやめる (= 冪等、 FIN 前なら peer へ STOP) */
+	/**
+	 * 受信をやめる (= 冪等、 FIN 前なら peer へ STOP)。
+	 *
+	 * 未読は破棄し、 lock 中の reader にはエラーを返す (= EOF と区別できる。
+	 * Rust 側の `stop()` 後の read と同じ振る舞い)。
+	 */
 	stopReceiving(): void {
 		if (this.#recvDone) return;
 		this.#recvDone = true;
@@ -163,7 +168,9 @@ class MuxStream {
 			this.#host.trySendFrame(encodeStreamFrame(MUX_TAG.STOP, this.id));
 		}
 		try {
-			this.#controller.close();
+			this.#controller.error(
+				new Error(`websocket mux stream ${this.id} was stopped locally`),
+			);
 		} catch {
 			// cancel 済み (= 既に終端している)
 		}
@@ -359,7 +366,9 @@ export class WebSocketConnection implements Connection, MuxHost {
 		}
 		this.#nextPeerId = id + 2;
 		if (this.#peerStreams >= MAX_CONCURRENT_PEER_STREAMS) {
+			// STOP で相手の write を止め、 FIN で相手の read を EOF で解く
 			this.trySendFrame(encodeStreamFrame(MUX_TAG.STOP, id));
+			this.trySendFrame(encodeStreamFrame(MUX_TAG.FIN, id));
 			return;
 		}
 		const stream = new MuxStream(id, true, this);

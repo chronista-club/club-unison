@@ -278,6 +278,8 @@ async function openConnection(
     return transports.webSocket().connect(fallbackOpts);
   }
 
+  // signal.aborted は await の間に変わる (= 型の絞り込みを効かせず毎回読む)
+  const callerAborted = (): boolean => opts.signal?.aborted === true;
   let webTransportError: unknown;
   try {
     return await connectWebTransportWithin(
@@ -287,12 +289,14 @@ async function openConnection(
     );
   } catch (err) {
     // caller 自身の abort は「やめて」なので、 別経路で続けない
-    if (opts.signal?.aborted === true) throw err;
+    if (callerAborted()) throw err;
     webTransportError = err;
   }
   try {
     return await transports.webSocket().connect(fallbackOpts);
   } catch (err) {
+    // フォールバック中の caller の abort も、 経路の失敗ではないのでそのまま返す
+    if (callerAborted()) throw err;
     throw new TransportFallbackError(webTransportError, err);
   }
 }

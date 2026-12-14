@@ -152,7 +152,7 @@ npm run typecheck      # tsc --noEmit (= type safety verification)
 | Component | Required |
 |---|---|
 | Browser | Chromium-based 95+ (= WebTransport native)。 WebTransport の無い browser (= iOS Safari 等) は WebSocket Mux 経由 |
-| Node.js | 20+ (= ESM + modern features) |
+| Node.js | 26+ (= package.json `engines`。 WebSocket Mux は Node 標準の `globalThis.WebSocket` を使う) |
 | TypeScript | 5.7+ (= consumer's tsconfig.json target) |
 | Rust server | `club-unison` major.minor 一致 |
 

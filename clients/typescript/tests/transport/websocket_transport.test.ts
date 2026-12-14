@@ -324,13 +324,13 @@ describe("streams", () => {
 		expect(ws.frames().at(-1)).toEqual({ type: "stop", streamId: 0 });
 	});
 
-	it("close() は reader が lock 中でも受信を終わらせ、 FIN と STOP を送る", async () => {
+	it("close() は reader が lock 中でも受信を終わらせ (= 未読破棄のエラー)、 FIN と STOP を送る", async () => {
 		const { conn, ws } = await open();
 		const s = await conn.openBidiStream();
 		const reading = readAll(s); // readable を lock したまま待つ
 		await tick();
 		await s.close();
-		await expect(reading).resolves.toEqual(new Uint8Array([]));
+		await expect(reading).rejects.toThrow(/stopped locally/);
 		const tail = ws.frames().slice(-2);
 		expect(tail).toContainEqual({ type: "fin", streamId: 0 });
 		expect(tail).toContainEqual({ type: "stop", streamId: 0 });
@@ -354,7 +354,11 @@ describe("streams", () => {
 		}
 		const over = MAX_CONCURRENT_PEER_STREAMS * 2 + 1;
 		ws.deliver(encodeStreamFrame(MUX_TAG.OPEN, over));
-		expect(ws.frames().at(-1)).toEqual({ type: "stop", streamId: over });
+		// STOP で server の write を止め、 FIN で server の read を解く
+		expect(ws.frames().slice(-2)).toEqual([
+			{ type: "stop", streamId: over },
+			{ type: "fin", streamId: over },
+		]);
 		expect(await conn.acceptBidiStream()).toBeDefined();
 	});
 
@@ -504,5 +508,15 @@ describe("closing socket", () => {
 		const s = await conn.openBidiStream();
 		ws.readyState = 2; // close event 前の CLOSING
 		await expect(s.close()).resolves.toBeUndefined();
+	});
+});
+
+describe("FIN idempotency", () => {
+	it("writable.close() の後に BidiStream.close() しても FIN は 1 つだけ", async () => {
+		const { conn, ws } = await open();
+		const s = await conn.openBidiStream();
+		await s.writable.close();
+		await s.close();
+		expect(ws.frames().filter((f) => f.type === "fin")).toHaveLength(1);
 	});
 });

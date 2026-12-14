@@ -46,8 +46,11 @@ export const MAX_DATAGRAM_SIZE = 64 * 1024;
 /** 送信時に 1 つの `STREAM_DATA` へ詰める payload の上限 */
 export const MAX_DATA_CHUNK = 64 * 1024;
 
-/** peer が同時に開いておける stream 数 (= 超過分は STOP で拒否) */
-export const MAX_CONCURRENT_PEER_STREAMS = 100;
+/**
+ * peer が同時に開いておける stream 数 (= 超過分は STOP + FIN で拒否)。
+ * Unison raw QUIC の `max_concurrent_bidi_streams` (1000) と同じ。
+ */
+export const MAX_CONCURRENT_PEER_STREAMS = 1000;
 
 /** stream 1 本あたりの未読受信バッファの上限 (= 超えたらその stream を reset) */
 export const STREAM_RECV_BUFFER_LIMIT = 16 * 1024 * 1024;

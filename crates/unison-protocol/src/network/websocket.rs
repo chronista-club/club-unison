@@ -97,9 +97,11 @@ pub const MAX_DATAGRAM_SIZE: usize = 64 * 1024;
 
 /// peer が同時に開いておける stream 数の上限。
 ///
-/// 超えた `STREAM_OPEN` には `STREAM_STOP` を返して拒否する (= 接続は保つ)。
-/// quinn の既定 (`max_concurrent_bidi_streams = 100`) に揃えている。
-pub const MAX_CONCURRENT_PEER_STREAMS: usize = 100;
+/// 超えた `STREAM_OPEN` には `STREAM_STOP` と `STREAM_FIN` を返して拒否する
+/// (= 開いた側の write は失敗し、 read は EOF で解ける。 接続は保つ)。
+/// Unison の raw QUIC 設定 (`max_concurrent_bidi_streams = 1000`、 `quic.rs`) に
+/// 揃え、 transport を替えても同時に開ける channel 数が変わらないようにしている。
+pub const MAX_CONCURRENT_PEER_STREAMS: usize = 1000;
 
 /// stream 1 本あたりの未読受信バッファの上限 (byte)。
 ///
@@ -120,6 +122,21 @@ const CLOSE_GRACE: Duration = Duration::from_secs(2);
 
 /// スタンドアロン server の WebSocket handshake 待ちの上限。
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 送信予算を使わない制御 frame (`OPEN` / `FIN` / `STOP`) を、 未送出のまま
+/// いくつまで積めるか。
+///
+/// 制御 frame は stream の drop 等の同期文脈で積むので予算待ちができない。
+/// peer が受信を止めたまま `OPEN` → `FIN` を繰り返すと、 応答の `FIN` が無制限に
+/// 溜まる。 この数を超えたら「peer が読んでいない」とみなして接続を閉じる。
+const MAX_QUEUED_CONTROL_FRAMES: usize = 64 * 1024;
+
+/// スタンドアロン server が張る TCP keepalive (= 半開き接続の検出)。
+///
+/// WebTransport / raw QUIC の keepalive 10s・idle 60s と同じ桁で、 無通信
+/// 30s 後から 10s 間隔で probe する (= 応答の無い peer は約 1 分で切れる)。
+const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
+const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// peer が受信 accept 待ちに積める datagram 数 (= 溢れた分は破棄)。
 const DATAGRAM_QUEUE: usize = 256;
@@ -300,6 +317,7 @@ impl State {
 /// writer task へ渡す送信要素。
 enum Outbound {
     /// 1 件の Mux frame。 permit は書き終わるまで送信バッファを占有する。
+    /// permit の無い frame は制御 frame として [`Core::queued_control`] で数える。
     Frame(Bytes, Option<OwnedSemaphorePermit>),
     /// 残りを吐いて WebSocket を閉じる。
     Close,
@@ -318,6 +336,13 @@ struct Core {
     recv_total: AtomicUsize,
     /// `accept_queue` への追加と close を `accept_bi` の待機者へ知らせる。
     accept_notify: Notify,
+    /// 未送出の制御 frame 数 (= [`MAX_QUEUED_CONTROL_FRAMES`] で打ち切る)。
+    queued_control: AtomicUsize,
+    /// 制御 frame が溜まりすぎたことを reader task へ知らせる。
+    ///
+    /// `enqueue` は state の lock 内からも呼ばれ、 そこでは `close` (= lock を取る)
+    /// を呼べないので、 閉じる仕事は reader task に渡す。
+    drain_stalled: Notify,
     datagram_rx: tokio::sync::Mutex<mpsc::Receiver<Bytes>>,
     closed_tx: watch::Sender<bool>,
 }
@@ -328,6 +353,11 @@ impl Core {
     }
 
     fn enqueue(&self, frame: Bytes, permit: Option<OwnedSemaphorePermit>) {
+        if permit.is_none()
+            && self.queued_control.fetch_add(1, Ordering::AcqRel) + 1 > MAX_QUEUED_CONTROL_FRAMES
+        {
+            self.drain_stalled.notify_one();
+        }
         // writer が既に終わっていれば捨てる (= 接続は閉じている)。
         let _ = self.out_tx.send(Outbound::Frame(frame, permit));
     }
@@ -496,7 +526,10 @@ impl Core {
         if st.peer_streams >= MAX_CONCURRENT_PEER_STREAMS {
             drop(st);
             debug!(id, "refusing stream beyond the concurrency limit");
-            return self.enqueue_peer_triggered(encode_stream_frame(TAG_STOP, id, &[]));
+            // STOP で相手の write を止め、 FIN で相手の read を EOF で解く
+            // (= 表に載せないので、 このままでは相手の read が永久に待つ)。
+            self.enqueue_peer_triggered(encode_stream_frame(TAG_STOP, id, &[]))?;
+            return self.enqueue_peer_triggered(encode_stream_frame(TAG_FIN, id, &[]));
         }
 
         let recv = Arc::new(Mutex::new(RecvState::default()));
@@ -546,9 +579,18 @@ impl Core {
             if r.buffered + len > STREAM_RECV_BUFFER_LIMIT {
                 Some(r.reset(RecvFailure::Overflow))
             } else {
+                // 読み手が見える前 (= push 前・lock 内) に計上する。 先に push すると
+                // 別 worker の poll_read が fetch_sub を先に済ませ、 総数が一瞬負に
+                // wrap する (= debug build では加算で overflow panic)。
+                let total = self.recv_total.fetch_add(len, Ordering::AcqRel) + len;
                 r.buffered += len;
                 r.buf.push_back(payload);
                 r.wake();
+                if total > CONNECTION_RECV_BUFFER_LIMIT {
+                    return Err(format!(
+                        "connection receive buffer exceeded {CONNECTION_RECV_BUFFER_LIMIT} bytes"
+                    ));
+                }
                 None
             }
         };
@@ -561,13 +603,6 @@ impl Core {
             );
             self.release_recv(id);
             return self.enqueue_peer_triggered(encode_stream_frame(TAG_STOP, id, &[]));
-        }
-
-        let total = self.recv_total.fetch_add(len, Ordering::AcqRel) + len;
-        if total > CONNECTION_RECV_BUFFER_LIMIT {
-            return Err(format!(
-                "connection receive buffer exceeded {CONNECTION_RECV_BUFFER_LIMIT} bytes"
-            ));
         }
         Ok(())
     }
@@ -920,6 +955,8 @@ impl WebSocketMuxConn {
             send_budget: Arc::new(Semaphore::new(SEND_BUFFER_LIMIT)),
             recv_total: AtomicUsize::new(0),
             accept_notify: Notify::new(),
+            queued_control: AtomicUsize::new(0),
+            drain_stalled: Notify::new(),
             datagram_rx: tokio::sync::Mutex::new(datagram_rx),
             closed_tx,
         });
@@ -1022,6 +1059,10 @@ where
         tokio::select! {
             biased;
             _ = async { let _ = closed.wait_for(|c| *c).await; } => break "closed".to_string(),
+            _ = core.drain_stalled.notified() => {
+                warn!(remote = %core.remote, "websocket mux peer is not draining control frames");
+                break "peer is not draining the connection".to_string();
+            }
             item = incoming.next() => match item {
                 Some(Ok(frame)) => {
                     if let Err(violation) = core.on_frame(frame) {
@@ -1071,6 +1112,9 @@ where
                 Outbound::Frame(frame, permit) => {
                     if guarded(&core, sink.as_mut().feed(frame)).await.is_err() {
                         break 'outer;
+                    }
+                    if permit.is_none() {
+                        core.queued_control.fetch_sub(1, Ordering::AcqRel);
                     }
                     drop(permit);
                 }
@@ -1250,6 +1294,13 @@ async fn serve_tcp(
     mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
     let _ = tcp.set_nodelay(true);
+    // 半開き TCP (= NAT の消失 / 端末の離脱で FIN が来ない) を放置しない。
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(TCP_KEEPALIVE_IDLE)
+        .with_interval(TCP_KEEPALIVE_INTERVAL);
+    if let Err(e) = socket2::SockRef::from(&tcp).set_tcp_keepalive(&keepalive) {
+        debug!(%remote, "failed to enable TCP keepalive: {e}");
+    }
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_MUX_FRAME_SIZE))
         .max_frame_size(Some(MAX_MUX_FRAME_SIZE));

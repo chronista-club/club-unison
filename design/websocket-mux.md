@@ -71,6 +71,10 @@ RFC 9000 の偶奇に倣う。
 | 送信側を finish せず drop | `STREAM_FIN` | 送信終了 | read が EOF (= quinn の暗黙 finish と同じ) |
 | `stop()` / `readable.cancel()` / EOF 前に受信側を drop | `STREAM_STOP` | 受信終了 (未読は破棄) | 以後の write が失敗 (`BrokenPipe`) |
 | 受信バッファ超過 (§3) | `STREAM_STOP` | read がエラー | 以後の write が失敗 |
+| 同時開設上限を超えた `STREAM_OPEN` を拒否 (§3) | `STREAM_STOP` + `STREAM_FIN` | (表に載せない) | write が失敗、 read が EOF |
+
+`stop()` / `close()` で受信をやめた後の read は、 Rust・TS とも EOF ではなく
+エラーを返す (= 未読を破棄したことを EOF と区別できる)。
 
 両方向とも終わった stream は表から消える。 その後に届いた frame (= 遅着) は捨てる。
 
@@ -97,10 +101,11 @@ WebSocket (= TCP 1 本) には stream 単位の flow control が無い。 方針
 | `MAX_MUX_FRAME_SIZE` | 1 MiB | protocol violation |
 | 送信 chunk (`MAX_DATA_CHUNK`) | 64 KiB | 大きな write はこの単位に分割 (= 他 stream の frame が間に入る) |
 | `MAX_DATAGRAM_SIZE` | 64 KiB | 送信は `Err`、 受信は破棄 |
-| `MAX_CONCURRENT_PEER_STREAMS` | 100 | その `STREAM_OPEN` に `STREAM_STOP` を返して拒否 (= 接続は保つ、 quinn 既定と同値) |
+| `MAX_CONCURRENT_PEER_STREAMS` | 1000 | その `STREAM_OPEN` に `STREAM_STOP` + `STREAM_FIN` を返して拒否 (= 相手の write は失敗・read は EOF、 接続は保つ)。 Unison raw QUIC の `max_concurrent_bidi_streams` と同値 |
 | `STREAM_RECV_BUFFER_LIMIT` | 16 MiB / stream | その stream だけ reset (= read がエラー、 相手へ `STREAM_STOP`) |
 | 接続全体の未読受信 (Rust) | 64 MiB | 接続を閉じる |
 | 送信キュー (Rust) | 1 MiB | write が待つ (= backpressure)。 datagram は捨てる |
+| 未送出の制御 frame (Rust、 `OPEN` / `FIN` / `STOP`) | 65536 件 | 接続を閉じる (= peer が受信を止めたまま `OPEN` → `FIN` を繰り返す攻撃で応答が溜まり続けない) |
 | `bufferedAmount` (TS) | 1 MiB | write が待つ / datagram は捨てる |
 
 読まない stream を blocking で待つ (= TCP の backpressure をそのまま掛ける) 案は
@@ -128,6 +133,9 @@ ProtocolServer::serve_connection(conn)                       ← 任意の Uniso
 - **`WebSocketServer`** — `tokio-tungstenite` のスタンドアロン ingress。
   `WebTransportServer` と対称な `bind` / `local_addr` / `start` / `start_with_shutdown`。
   TLS は持たない (= `ws://`)。 shutdown で確立済みの接続も閉じる。 handshake は 10 秒で打ち切る。
+  受け付けた TCP には keepalive (無通信 30s 後から 10s 間隔) を張り、 NAT の消失や
+  端末の離脱で FIN が来ない半開き接続を約 1 分で切る (= WebTransport / raw QUIC の
+  keepalive 10s・idle 60s と同じ桁)。
 
 ### 4.2 axum への相乗り
 
@@ -168,6 +176,9 @@ async fn unison_ws(
 - axum の `Message::Binary` は `Bytes` を持つので copy は発生しない。
 - 受信 frame 上限は `WebSocketUpgrade::max_message_size(MAX_MUX_FRAME_SIZE)` で
   WebSocket 層でも揃えておくと、 巨大メッセージを読み切る前に弾ける。
+- **生存確認は呼び出し側の必須事項**。 `WebSocketMuxConn` 自身は ping を打たない。
+  axum 側で TCP keepalive / 定期 Ping / idle timeout のどれかを入れないと、 半開きの
+  接続 (= 接続台帳・broadcast 配信先・task) が残り続ける。
 
 ### 4.3 close
 
@@ -224,8 +235,10 @@ flowchart TD
 - **TCP の HoL blocking**: 1 本の TCP 上なので、 パケットロス時は全 stream が
   同時に待つ。 stream 間の隔離は「frame の interleave」と「詰まった stream の reset」まで。
   この経路は「QUIC が使えない環境で動くこと」を優先した fallback。
-- **keepalive**: Mux 自体は ping を打たない。 idle 切断の対策は WebSocket 層
-  (= 前段 proxy の timeout 設定、 axum / tungstenite の ping) に委ねる。
+- **keepalive**: Mux 自体は ping を打たない。 スタンドアロン `WebSocketServer` は
+  TCP keepalive で半開きを切る。 `WebSocketMuxConn` を直接使う場合は呼び出し側の
+  責務 (§4.2)。 proxy の idle timeout より短い間隔で何かが流れる必要があるなら、
+  WebSocket 層の Ping を足すこと。
 - **0-RTT / connection migration** は無い (= 再接続は caller 責務、 QUIC と同じ)。
 
 ## 7. テスト

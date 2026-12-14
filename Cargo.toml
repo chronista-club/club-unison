@@ -41,6 +41,8 @@ wtransport = { version = "0.7", default-features = false, features = ["self-sign
 # WebSocket Mux — WebTransport 非対応ブラウザ / UDP 遮断環境向けの TCP ingress。
 # TLS は前段 (Caddy / axum 側) で終端する想定なので TLS feature は入れない。
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+# WebSocketServer の TCP keepalive (= quinn 経由で既に依存木にある)
+socket2 = "0.6"
 
 # Error handling
 thiserror = "2.0"

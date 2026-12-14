@@ -265,6 +265,21 @@ describe("automatic WebSocket fallback", () => {
 	});
 });
 
+describe("abort during the WebSocket phase", () => {
+	it("フォールバック中の caller の abort は TransportFallbackError に包まずそのまま投げる", async () => {
+		const ctrl = new AbortController();
+		const pending = connectWith(
+			{ ...BASE, url: "https://x", fallbackWebsocketUrl: FALLBACK, signal: ctrl.signal },
+			factories(fakeTransport(fail("wt down")), fakeTransport(hangUntilAborted)),
+		);
+		await new Promise((r) => setTimeout(r, 10));
+		ctrl.abort(new Error("user cancelled"));
+		const err = await pending.catch((e: unknown) => e);
+		expect(err).not.toBeInstanceOf(TransportFallbackError);
+		expect((err as Error).message).toBe("user cancelled");
+	});
+});
+
 describe("auth failure does not fall back", () => {
 	it("WebTransport 確立後の unison.auth 拒否はそのまま throw (= WebSocket を試さない)", async () => {
 		const { client, server } = MockConnection.pair();
@@ -293,7 +308,19 @@ describe("auth failure does not fall back", () => {
 });
 
 describe("defaults", () => {
-	it("webTransportTimeoutMs の既定は fallback 指定時だけ効く", async () => {
+	it("fallback が無ければ WebTransport の確立を timeout で打ち切らない", async () => {
+		vi.useFakeTimers();
+		try {
+			const wt = fakeTransport(hangUntilAborted);
+			void connectWith({ ...BASE, url: "https://x" }, factories(wt, fakeTransport(succeed)));
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(wt.calls[0]?.signal).toBeUndefined();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("fallback 指定時の webTransportTimeoutMs の既定は 3000ms", async () => {
 		vi.useFakeTimers();
 		try {
 			const wt = fakeTransport(hangUntilAborted);

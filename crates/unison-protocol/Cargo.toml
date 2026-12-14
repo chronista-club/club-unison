@@ -68,6 +68,7 @@ wtransport.workspace = true
 
 # WebSocket Mux ingress (= WebTransport 非対応ブラウザ / UDP 遮断環境向け)
 tokio-tungstenite.workspace = true
+socket2.workspace = true
 
 # Error handling
 thiserror.workspace = true
