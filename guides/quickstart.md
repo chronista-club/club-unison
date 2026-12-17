@@ -253,8 +253,9 @@ SDK は cert pinning を **loopback host（`localhost` / `127.0.0.1` / `[::1]`�
 | Safari 18+ | datagram は部分対応、stream は実装中 |
 | Firefox | flag 有効化が必要 |
 
-v1.0 では **Chromium 系のみ公式サポート**。Safari / Firefox 対応と
-WebSocket polyfill は v1.x で caller demand 駆動。
+WebTransport が無いブラウザ（iOS Safari 等）や UDP を遮断する network では、
+`connect({ url, fallbackWebsocketUrl })` で WebSocket Mux へ自動フォールバック
+できる（[`typescript-sdk.md`](typescript-sdk.md) §2「transport の選び方」）。
 
 ### 5.4 Node.js から接続する
 

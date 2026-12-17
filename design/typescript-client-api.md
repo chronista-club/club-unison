@@ -410,14 +410,22 @@ Phase 2 では「connection-level codec 一律」 のみ実装、 channel 別 co
 | Safari 18+ | 🟡 partial | iOS 18 限定で datagram OK、 stream は実装中 |
 | Firefox 135+ | 🟡 behind flag | nightly で動作確認可、 default false |
 
-### 7.2 Phase 2 では native のみ、 polyfill は v1.x
+### 7.2 WebTransport が無い環境 — WebSocket Mux へフォールバック
 
-v1.0 では:
-- **Chromium 系のみ official support** (= Vantage Point dashboard は Chrome dev 想定で OK)
-- Safari / Firefox は「caller が WebTransport flag を有効化 / wait for native」
-- polyfill (= WebSocket fallback) は v1.x で chronista-club 外 caller 出現後に検討
+v1.0 は Chromium 系のみを official support とし、 WebSocket fallback を v1.x へ
+先送りしていた。 chronista-hub の新 WebUI (= iOS Safari / UDP 遮断 Wi-Fi を含む)
+で必要になったため、 **WebSocket Mux transport** を追加した
+(= 設計: [`websocket-mux.md`](websocket-mux.md))。
+
+- `url` が `ws://` / `wss://` なら WebSocket Mux で直接つなぐ。
+- `url` が `https://` で `fallbackWebsocketUrl` があれば、 WebTransport が無い /
+  確立に失敗した / `webTransportTimeoutMs` (既定 3000ms) 内に確立しない場合に
+  WebSocket Mux へ自動で落ちる。
+- 確立後の `unison.auth` 拒否はフォールバックしない。
 
 ### 7.3 Detection / graceful degradation
+
+`fallbackWebsocketUrl` を渡さない場合の振る舞い (= 従来どおり):
 
 ```typescript
 const client = await connect({ url: "..." });

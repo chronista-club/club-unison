@@ -33,16 +33,45 @@ import {
   DEFAULT_OPEN_TIMEOUT_MS,
   UnisonChannelImpl,
 } from "./channel/unison_channel.js";
+import { TransportFallbackError, UnisonTransportError } from "./transport/errors.js";
 import type { Connection, ConnectOptions, Transport } from "./transport/types.js";
 import { WebTransportClient } from "./transport/web_transport.js";
+import { WebSocketTransport } from "./transport/websocket_transport.js";
+
+/**
+ * `fallbackWebsocketUrl` 指定時に WebTransport の確立を待つ既定 ms。
+ *
+ * UDP を遮断する network では QUIC handshake が失敗せず黙って待たされる
+ * (= browser の handshake timeout まで数十秒)。 その間を待たずに WebSocket へ
+ * 移るための上限。
+ */
+export const DEFAULT_WEBTRANSPORT_TIMEOUT_MS = 3_000;
 
 /** `connect()` への入力 (= `ConnectOptions` を SDK レベルに拡張) */
 export interface UnisonConnectOptions extends ConnectOptions {
   /**
-   * 使用する transport (= default: WebTransport)。 test では mock transport を
-   * 注入する。 caller は通常省略する。
+   * 使用する transport。 省略時は `url` の scheme で選ぶ (= `https://` →
+   * WebTransport、 `ws://` / `wss://` → WebSocket Mux)。 指定した場合は
+   * フォールバックしない。 test では mock transport を注入する。
    */
   transport?: Transport;
+  /**
+   * WebTransport が使えないときに接続する WebSocket Mux の URL
+   * (= `ws://` / `wss://`)。 `url` が `https://` のときだけ効く。
+   *
+   * 次のどれかで WebSocket へ自動フォールバックする:
+   * - 実行環境に WebTransport が無い (= iOS Safari 等)
+   * - WebTransport の確立に失敗した (= UDP 遮断 等)
+   * - `webTransportTimeoutMs` 内に確立しなかった
+   *
+   * 確立した後の失敗 (= `unison.auth` の拒否 等) はフォールバックしない。
+   */
+  fallbackWebsocketUrl?: string;
+  /**
+   * `fallbackWebsocketUrl` 指定時、 WebTransport の確立を待つ ms
+   * (= default: `DEFAULT_WEBTRANSPORT_TIMEOUT_MS`)。
+   */
+  webTransportTimeoutMs?: number;
   /** 全 channel 共有の payload codec (= default: JsonCodec、 design §5.1) */
   codec?: Codec<ChannelPayload>;
   /**
@@ -168,14 +197,132 @@ export class UnisonClient {
 }
 
 /**
+ * 実 transport の生成口 (= test で fake を差し込むための継ぎ目)。
+ *
+ * @internal public API ではない。
+ */
+export interface TransportFactories {
+  /** 実行環境に WebTransport があるか */
+  webTransportAvailable(): boolean;
+  webTransport(): Transport;
+  webSocket(): Transport;
+}
+
+const DEFAULT_TRANSPORTS: TransportFactories = {
+  webTransportAvailable: () => typeof globalThis.WebTransport === "function",
+  webTransport: () => new WebTransportClient(),
+  webSocket: () => new WebSocketTransport(),
+};
+
+function isWebSocketUrl(url: string): boolean {
+  try {
+    const { protocol } = new URL(url);
+    return protocol === "ws:" || protocol === "wss:";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * WebTransport を `timeoutMs` まで試す。
+ *
+ * 試行には専用の signal を渡し、 timeout と caller の abort の両方でそれを
+ * abort する。 確立できたら timer は止め、 caller の abort は確立後の
+ * kill-switch として繋いだままにする。
+ */
+async function connectWebTransportWithin(
+  transport: Transport,
+  opts: UnisonConnectOptions,
+  timeoutMs: number,
+): Promise<Connection> {
+  const attempt = new AbortController();
+  const { signal } = opts;
+  const forwardAbort = (): void => attempt.abort(signal?.reason);
+  if (signal?.aborted === true) forwardAbort();
+  else signal?.addEventListener("abort", forwardAbort, { once: true });
+  const timer = setTimeout(() => {
+    attempt.abort(
+      new UnisonTransportError(
+        `WebTransport did not connect within ${timeoutMs}ms`,
+        "transport",
+      ),
+    );
+  }, timeoutMs);
+  try {
+    return await transport.connect({ ...opts, signal: attempt.signal });
+  } catch (err) {
+    signal?.removeEventListener("abort", forwardAbort);
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** `url` / `fallbackWebsocketUrl` に従って transport を選び、 接続を確立する */
+async function openConnection(
+  opts: UnisonConnectOptions,
+  transports: TransportFactories,
+): Promise<Connection> {
+  if (opts.transport !== undefined) return opts.transport.connect(opts);
+  if (isWebSocketUrl(opts.url)) return transports.webSocket().connect(opts);
+
+  const fallbackUrl = opts.fallbackWebsocketUrl;
+  if (fallbackUrl === undefined) return transports.webTransport().connect(opts);
+  if (!isWebSocketUrl(fallbackUrl)) {
+    throw new Error(
+      `fallbackWebsocketUrl must be a ws:// or wss:// URL; got "${fallbackUrl}"`,
+    );
+  }
+  const fallbackOpts: UnisonConnectOptions = { ...opts, url: fallbackUrl };
+  if (!transports.webTransportAvailable()) {
+    return transports.webSocket().connect(fallbackOpts);
+  }
+
+  // signal.aborted は await の間に変わる (= 型の絞り込みを効かせず毎回読む)
+  const callerAborted = (): boolean => opts.signal?.aborted === true;
+  let webTransportError: unknown;
+  try {
+    return await connectWebTransportWithin(
+      transports.webTransport(),
+      opts,
+      opts.webTransportTimeoutMs ?? DEFAULT_WEBTRANSPORT_TIMEOUT_MS,
+    );
+  } catch (err) {
+    // caller 自身の abort は「やめて」なので、 別経路で続けない
+    if (callerAborted()) throw err;
+    webTransportError = err;
+  }
+  try {
+    return await transports.webSocket().connect(fallbackOpts);
+  } catch (err) {
+    // フォールバック中の caller の abort も、 経路の失敗ではないのでそのまま返す
+    if (callerAborted()) throw err;
+    throw new TransportFallbackError(webTransportError, err);
+  }
+}
+
+/**
  * Unison server に接続し `UnisonClient` を返す。
  *
- * - `opts.transport` 省略時は WebTransport (= browser native)。
+ * - transport は `url` の scheme で選ぶ (= `https://` → WebTransport、
+ *   `ws://` / `wss://` → WebSocket Mux)。 `fallbackWebsocketUrl` を渡すと
+ *   WebTransport が使えない環境で WebSocket へ自動フォールバックする。
  * - library は auto-reconnect しない (= caller 責務、 design §4.1)。
  */
 export async function connect(opts: UnisonConnectOptions): Promise<UnisonClient> {
-  const transport = opts.transport ?? new WebTransportClient();
-  const connection = await transport.connect(opts);
+  return connectWith(opts, DEFAULT_TRANSPORTS);
+}
+
+/**
+ * `connect` の本体 (= transport の生成口を差し替えられる)。
+ *
+ * @internal test 用。 caller は `connect` を使う。
+ */
+export async function connectWith(
+  opts: UnisonConnectOptions,
+  transports: TransportFactories,
+): Promise<UnisonClient> {
+  const connection = await openConnection(opts, transports);
   const codec = opts.codec ?? defaultCodec;
 
   // identity handshake (= server-opened stream の `__identity` を読む)。

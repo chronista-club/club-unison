@@ -13,6 +13,11 @@ export class AsyncQueue<T> implements AsyncIterableIterator<T> {
   #pending: ((r: IteratorResult<T>) => void) | undefined;
   #closed = false;
 
+  /** 未消費のまま溜まっている値の数 (= producer 側の上限判定用) */
+  get size(): number {
+    return this.#buffer.length;
+  }
+
   /** 値を 1 件投入 (= 待機中 consumer があれば即配送) */
   push(value: T): void {
     if (this.#closed) return;

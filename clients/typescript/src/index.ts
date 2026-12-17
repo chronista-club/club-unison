@@ -19,7 +19,9 @@ export type {
 	TrustMode,
 } from "./transport/types.js";
 export {
+	TransportFallbackError,
 	UnisonTransportError,
+	WebSocketUnsupportedError,
 	WebTransportUnsupportedError,
 } from "./transport/errors.js";
 export {
@@ -29,6 +31,16 @@ export {
 	// caller-facing entry は client.ts の `connect` (下記参照)。
 	connect as connectTransport,
 } from "./transport/web_transport.js";
+// WebSocket Mux (= WebTransport 非対応ブラウザ / UDP 遮断環境向けの経路)
+export {
+	WebSocketConnection,
+	WebSocketTransport,
+	connect as connectWebSocket,
+} from "./transport/websocket_transport.js";
+export {
+	MuxProtocolError,
+	WEBSOCKET_SUBPROTOCOL,
+} from "./transport/websocket_mux.js";
 
 // === Phase 2c: channel ===
 export type {
@@ -117,7 +129,11 @@ export { ProtoCodec } from "./codec/proto_codec.js";
 // === Top-level API === (= Phase 3b、 UnisonClient facade)
 // `connect` が caller-facing の primary entry (= design §3.1/§4.1)。
 export type { UnisonConnectOptions } from "./client.js";
-export { UnisonClient, connect } from "./client.js";
+export {
+	DEFAULT_WEBTRANSPORT_TIMEOUT_MS,
+	UnisonClient,
+	connect,
+} from "./client.js";
 
 // SDK version (= package.json と同期)
 export const VERSION = "1.2.0";
