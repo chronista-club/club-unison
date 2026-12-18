@@ -12,6 +12,12 @@
   - Rust: HTTP フレームワーク非依存の `WebSocketMuxConn`（axum 等へ相乗り可能）、任意の `UnisonConn` を捌く `ProtocolServer::serve_connection`、`tokio-tungstenite` によるスタンドアロン `WebSocketServer`、E2E 用 `websocket_echo_server` example。
   - TypeScript SDK: `WebSocketTransport` / `WebSocketConnection`。`connect()` は `ws://` / `wss://` を直接受け、`https://` + `fallbackWebsocketUrl` 指定時は WebTransport が無い / 確立失敗 / `webTransportTimeoutMs`（既定 3000ms）超過で WebSocket へ自動フォールバックする（確立後の認証拒否はフォールバックしない）。`TransportFallbackError` / `WebSocketUnsupportedError` / `MuxProtocolError` を追加。
 
+- **Swift SDK: server 起点 stream と `unison::sync` の Slave** — Swift の app が `unison::sync::SyncServer` / club-field に Slave として入り、Rust の Slave と同じ正本を双方向に同期できるようにした（`design/sync.md` §3）。
+  - `Connection` が接続のあいだ server 起点 stream を受け続け、先頭 frame の method で振り分ける（`__identity` / `FeedAcceptor` で登録した channel / それ以外は閉じる）。`FeedAcceptor` / `ServerStream` を追加。宣言 frame と同じ chunk に乗った後続 frame も落とさない。
+  - `Slots` / `Slave` / `ConnectedSlave`（`join` / `attach` / `leave`）、`SlotState` / `SlotUpdate` / `Snapshot`、`SyncError`。`Set` / `Join` / `Update` は protobuf と JSON の両方の応答を読む（club-field は JSON で応える）。同時 `Set` は 128 まで、上流から外れたら待ちは必ず戻る。
+  - `Connection.openRawChannel(_:)` / `RawRequestChannel.requestRaw(method:payload:)`（payload を byte 列のまま送り受けする）。
+  - wire 互換の検証: Rust golden fixture（`tests/fixtures/wire/sync_*.hex`）と byte 一致、`sync_probe_server` example 相手の実 QUIC live テスト（`SyncLiveTests`、環境変数で gate）。
+
 ### Fixed
 
 - TS SDK: `WebTransportConnection.events()` で `connected` を受け取った直後に接続が閉じると、終端 event が届かず購読が永久に待つ競合を修正。

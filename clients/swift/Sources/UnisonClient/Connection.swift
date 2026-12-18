@@ -27,18 +27,31 @@ public struct ServerIdentity: Sendable, Equatable {
 }
 
 /// 確立済みの Unison 接続。 channel の open と lifecycle event を提供する。
+///
+/// 接続のあいだ、 server 起点の stream を受け続け、 先頭 frame の method で振り分ける
+/// (= Rust `client_accept_bi_loop`): `__identity` は `serverIdentity()` へ、
+/// `FeedAcceptor` で登録した channel 名はその受け口へ。 どちらでもない stream は閉じる。
 public actor Connection {
     private let transport: any ChannelTransport
     private nonisolated let events: AsyncStream<ConnectionEvent>
     private nonisolated let eventSink: AsyncStream<ConnectionEvent>.Continuation
     private var isDisconnected = false
+    /// server 起点 stream を受け続ける loop (接続で 1 本)。
+    private var acceptLoop: Task<Void, Never>?
     private var identity: ServerIdentity?
-    /// 進行中の identity の読み込み (接続で 1 本)。
-    private var identityRead: Task<Void, Never>?
-    /// 直前の読み込みが失敗した理由 (= 待ち始める前に終わっていた読み込みの error を返す)。
+    /// identity が読めなかった理由 (= server は identity を 1 回しか送らないので、 以降も同じ)。
     private var identityFailure: (any Error)?
     private var identityWaiters: [(id: UInt64, cont: CheckedContinuation<ServerIdentity, any Error>)] = []
     private var nextIdentityWaiterID: UInt64 = 0
+    /// server 起点 channel の受け口 (channel 名 → 登録)。
+    private var serverChannels: [String: (token: UInt64, inbox: ServerChannelInbox)] = [:]
+    private var nextServerChannelToken: UInt64 = 0
+    /// 受け口に渡した server stream。 接続が切れたら閉じる。
+    private var serverStreams: [WeakServerStream] = []
+
+    private struct WeakServerStream {
+        weak var stream: ServerStream?
+    }
 
     init(transport: any ChannelTransport) {
         self.transport = transport
@@ -51,12 +64,35 @@ public actor Connection {
             Task { [weak self] in await self?.transportClosed(reason: reason) }
         }
         Task { await transport.onClosed(closed) }
+        Task { [weak self] in await self?.startAcceptLoop() }
     }
 
-    /// identity の読み込みは transport を掴んで待つので、 手放された接続では止める
+    /// server 起点 stream を受け続ける loop を起こす。 accept は transport を掴んで待つが、
+    /// Connection は弱参照で持つ (= 手放された接続は deinit で loop を止める)。
+    /// 起こす前に届いた stream は transport が溜めておく。
+    private func startAcceptLoop() {
+        guard !isDisconnected, acceptLoop == nil else { return }
+        let transport = self.transport
+        acceptLoop = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let stream = try? await transport.acceptStream() else { break }
+                Task { [weak self] in
+                    let declared = try? await ServerStream.readDeclaration(from: stream)
+                    guard let self, let declared else {
+                        await stream.close()
+                        return
+                    }
+                    await self.route(declared.message, stream: stream, rest: declared.rest)
+                }
+            }
+            await self?.acceptEnded()
+        }
+    }
+
+    /// accept loop は transport を掴んで待つので、 手放された接続では止める
     /// (= 止めないと transport が解放されず、 QUIC 接続が残る)。
     deinit {
-        identityRead?.cancel()
+        acceptLoop?.cancel()
     }
 
     /// 接続ライフサイクル event ストリーム。
@@ -68,27 +104,28 @@ public actor Connection {
         events
     }
 
-    /// server の自己記述を取得する (= identity stream を accept して読む)。
+    /// server の自己記述を取得する (= server が開く identity stream を読む)。
     ///
-    /// server は identity を接続につき 1 回しか送らないので、 読み込みは接続で 1 本に
-    /// まとめる。 同時に呼んでも全員が同じ値を受け取り、 一度読めたら以降は同じ値を返す。
+    /// server は identity を接続につき 1 回しか送らない。 接続は accept を回し続けて
+    /// identity を受け取っておくので、 呼ぶ時期によらず同じ値が返る。 同時に呼んでも
+    /// 全員が同じ値を受け取る。 他の server 起点 stream (`FeedAcceptor`) と奪い合わない。
     ///
     /// `timeout` (既定 5 秒) 以内に identity が届かなければ `UnisonError.timeout`。
-    /// nil を渡すと期限を付けない。 期限や cancel で戻っても読み込みは続くので、
+    /// nil を渡すと期限を付けない。 期限や cancel で戻っても受け取りは続くので、
     /// あとから届けば次の呼び出しで読める。
     public func serverIdentity(
         timeout: Duration? = UnisonClient.defaultIdentityTimeout
     ) async throws -> ServerIdentity {
         if let identity { return identity }
+        if let identityFailure { throw identityFailure }
         guard !isDisconnected else { throw UnisonError.notConnected }
-        startIdentityReadIfNeeded()
         return try await withTimeout(timeout) { [weak self] in
             guard let self else { throw UnisonError.notConnected }
             return try await self.awaitIdentity()
         }
     }
 
-    /// identity の読み込みが終わるのを待つ。 Task の cancel で `CancellationError`。
+    /// identity が届くのを待つ。 Task の cancel で `CancellationError`。
     private func awaitIdentity() async throws -> ServerIdentity {
         let id = nextIdentityWaiterID
         nextIdentityWaiterID += 1
@@ -96,11 +133,12 @@ public actor Connection {
             try await withCheckedThrowingContinuation { cont in
                 if let identity {
                     cont.resume(returning: identity)
+                } else if let identityFailure {
+                    cont.resume(throwing: identityFailure)
+                } else if isDisconnected {
+                    cont.resume(throwing: UnisonError.notConnected)
                 } else if Task.isCancelled {
                     cont.resume(throwing: CancellationError())
-                } else if identityRead == nil {
-                    // 待ち始める前に、 読み込みが失敗して終わっている。
-                    cont.resume(throwing: identityFailure ?? UnisonError.notConnected)
                 } else {
                     identityWaiters.append((id, cont))
                 }
@@ -116,39 +154,8 @@ public actor Connection {
         }
     }
 
-    private func startIdentityReadIfNeeded() {
-        guard identity == nil, identityRead == nil else { return }
-        identityFailure = nil
-        let transport = self.transport
-        identityRead = Task { [weak self] in
-            let result: Result<ServerIdentity, any Error>
-            do {
-                guard let stream = try await transport.acceptStream() else {
-                    throw UnisonError.notConnected
-                }
-                // 読み終えたら (失敗しても、 cancel されても) identity stream は閉じる。
-                let identity = try await withTaskCancellationHandler {
-                    do {
-                        let identity = try await IdentityHandshake.read(from: stream)
-                        await stream.close()
-                        return identity
-                    } catch {
-                        await stream.close()
-                        throw error
-                    }
-                } onCancel: {
-                    Task { await stream.close() }
-                }
-                result = .success(identity)
-            } catch {
-                result = .failure(error)
-            }
-            await self?.identityReadFinished(result)
-        }
-    }
-
-    private func identityReadFinished(_ result: Result<ServerIdentity, any Error>) {
-        identityRead = nil
+    private func resolveIdentity(_ result: Result<ServerIdentity, any Error>) {
+        guard identity == nil, identityFailure == nil else { return }
         switch result {
         case .success(let value):
             identity = value
@@ -162,6 +169,56 @@ public actor Connection {
         }
     }
 
+    /// 宣言 frame を読み終えた server 起点 stream を振り分ける。
+    private func route(_ message: Protocol_ProtocolMessage, stream: any ChannelStream, rest: FrameReader) async {
+        guard !isDisconnected else {
+            await stream.close()
+            return
+        }
+        if message.method == IdentityHandshake.method {
+            await stream.close()
+            resolveIdentity(Result { try IdentityHandshake.parse(message.payload) })
+            return
+        }
+        guard let entry = serverChannels[message.method] else {
+            // 受け口の無い channel (= Rust と同じく捨てる)。
+            await stream.close()
+            return
+        }
+        let server = ServerStream(channel: message.method, stream: stream, reader: rest)
+        serverStreams.removeAll { $0.stream == nil }
+        serverStreams.append(WeakServerStream(stream: server))
+        await entry.inbox.push(server)
+    }
+
+    /// transport が accept を終えた (= 接続が閉じた)。 identity はもう届かない。
+    private func acceptEnded() {
+        resolveIdentity(.failure(UnisonError.notConnected))
+    }
+
+    /// server 起点 `name` の受け口を登録する (`FeedAcceptor.register`)。
+    /// 切れた接続では、 登録した時点で受け口を閉じる。
+    func registerServerChannel(_ name: String) async -> (token: UInt64, inbox: ServerChannelInbox) {
+        let token = nextServerChannelToken
+        nextServerChannelToken += 1
+        let inbox = ServerChannelInbox()
+        let previous = serverChannels[name]
+        if isDisconnected {
+            await inbox.finish()
+        } else {
+            serverChannels[name] = (token, inbox)
+        }
+        await previous?.inbox.finish()
+        return (token, inbox)
+    }
+
+    /// 登録を外す (= 以降に届いた同名の stream は閉じる)。 別の登録に置き換わっていたら何もしない。
+    func unregisterServerChannel(_ name: String, token: UInt64) async {
+        guard let entry = serverChannels[name], entry.token == token else { return }
+        serverChannels[name] = nil
+        await entry.inbox.finish()
+    }
+
     /// stream channel を開く (= 新 stream → `__channel:{name}` open → open_ack 待ち)。
     ///
     /// `timeout` (既定 5 秒) 以内に server が応えなければ `UnisonError.timeout`。
@@ -172,10 +229,22 @@ public actor Connection {
         timeout: Duration? = UnisonClient.defaultOpenTimeout
     ) async throws -> StreamChannel<M> {
         _ = meta
+        return StreamChannel(core: try await openCore(name: M.name, timeout: timeout))
+    }
+
+    /// 名前だけで stream channel を開く (= 型付きの `StreamChannelMeta` を持たない channel、
+    /// payload を自分で encode / decode する channel 用)。 期限と後始末は `openChannel` と同じ。
+    public func openRawChannel(
+        _ name: String,
+        timeout: Duration? = UnisonClient.defaultOpenTimeout
+    ) async throws -> RawStreamChannel {
+        RawStreamChannel(core: try await openCore(name: name, timeout: timeout))
+    }
+
+    private func openCore(name: String, timeout: Duration?) async throws -> StreamChannelCore {
         guard !isDisconnected else { throw UnisonError.notConnected }
         let transport = self.transport
-        let name = M.name
-        let core = try await withTimeout(timeout) {
+        return try await withTimeout(timeout) {
             let stream = try await transport.openStream()
             let core = StreamChannelCore(name: name, stream: stream)
             await core.start()
@@ -187,7 +256,6 @@ public actor Connection {
             }
             return core
         }
-        return StreamChannel(core: core)
     }
 
     /// credential を提示して connection を認証する (= connection-level authN、 v1.4.0)。
@@ -224,21 +292,38 @@ public actor Connection {
 
     /// 接続を切断する。 開いている channel の stream も閉じる。 何度呼んでもよい。
     public func disconnect() async {
-        finish(reason: nil)
+        await finish(reason: nil)
         await transport.close()
     }
 
     /// transport が閉じた (= 相手からの切断 / 経路の失敗)。
     private func transportClosed(reason: String?) async {
         guard !isDisconnected else { return }
-        finish(reason: reason)
+        await finish(reason: reason)
         await transport.close()
     }
 
-    private func finish(reason: String?) {
+    /// 接続の終わり。 待っている identity / 受け口を起こし、 渡した server stream を閉じる。
+    private func finish(reason: String?) async {
         guard !isDisconnected else { return }
         isDisconnected = true
+        acceptLoop?.cancel()
         eventSink.yield(.disconnected(reason: reason))
         eventSink.finish()
+        let waiters = identityWaiters
+        identityWaiters.removeAll()
+        for waiter in waiters {
+            waiter.cont.resume(throwing: UnisonError.notConnected)
+        }
+        let inboxes = serverChannels.values.map(\.inbox)
+        serverChannels.removeAll()
+        let streams = serverStreams.compactMap(\.stream)
+        serverStreams.removeAll()
+        for inbox in inboxes {
+            await inbox.finish()
+        }
+        for stream in streams {
+            await stream.close()
+        }
     }
 }

@@ -7,6 +7,7 @@
 - テスト:
   - Small: [`crates/unison-protocol/tests/test_small_sync.rs`](../crates/unison-protocol/tests/test_small_sync.rs)
   - Medium (実 QUIC): [`crates/unison-protocol/tests/test_medium_sync.rs`](../crates/unison-protocol/tests/test_medium_sync.rs)
+- Swift Slave: [`clients/swift/Sources/UnisonClient/Sync/`](../clients/swift/Sources/UnisonClient/Sync/)（§3）
 
 ---
 
@@ -89,3 +90,22 @@
 
 - `Relay::set_bytes` は `Mutex` を握って `Source::upstream(&held.slave)`（`Arc<dyn Upstream>`）を取り出した直後に lock を手放し、その後に `upstream.set_bytes(slot, payload).await` を待つ。
 - これにより、ある下流の `Set` が上流の返事を待っていても、他の下流の `Join` や別の `Set` は一切ブロックされない。
+
+---
+
+## 3. Swift Slave（`UnisonSync`）
+
+Swift client（`clients/swift`）は **Slave だけ** を持つ。正本（`Origin`）と中継（`Relay`）は Rust 側に置き、Swift の app（例: ladyland）は `SyncServer` / club-field に純粋な Slave として入る。
+
+| Swift | Rust の対応物 | 役割 |
+|---|---|---|
+| `SlotState` / `SlotUpdate` / `Snapshot` | 同名 | 値はエンコード済み `Data`。`decodeJSON`、`Snapshot(protoData:)` / `Snapshot(jsonData:)` |
+| `Slots` | `Slots` | I/O なしの値型。`merge`（同じ代で手元より新しい rev だけ）、`seq` / `changesSince` |
+| `Slave`（actor） | `Slave` | `get` / `snapshot` / `changed()`（読み位置 1 つ）/ `setBytes` / `setJSON` / `setProto` |
+| `ConnectedSlave` | `ConnectedSlave` | `join(connection:)`（標準の `Join`）/ `attach(snapshot:controlChannel:feedStream:)`（独自の `Join` の後）/ `leave()`。出ていくのは `leave()` か `slave` を手放したとき（Rust の drop と同じ） |
+| `FeedAcceptor` / `ServerStream` | `FeedAcceptor` / `UnisonStream` | server 起点 feed の受け口と、宣言 frame の後続を直読する stream |
+
+- **server 起点 stream の振り分け**: `Connection` は接続のあいだ accept を回し、先頭 frame の method で振り分ける（`__identity` → `serverIdentity()`、登録済みの channel 名 → `FeedAcceptor`、それ以外は閉じる。= Rust `client_accept_bi_loop`）。宣言 frame と後続の `Update` が同じ chunk に乗っても、残りの byte は `ServerStream` に引き継ぐ。`Join` を送る前に `FeedAcceptor` を登録しておけば、応答より先に開かれた feed も取りこぼさない。
+- **codec**: 送るのは protobuf（`JoinRequestProto` / `SetRequestProto`）。受けるのは protobuf と JSON の両方で、先頭の空白でない byte が `{` なら JSON（= Rust `is_json_object_payload`）。club-field は `Join` / `Set` に JSON で応え（`Join` の応答は名札付きの `FieldSnapshot`。`Snapshot(jsonData:)` は余分な key を無視する）、`SyncServer` は request と同じ codec で応える。JSON の `value` は JSON の byte 列として payload に入る。
+- **待ちは必ず戻る**: feed が終わる（配り手が止まった / 接続が切れた / `leave()`）と、待っている `changed()` は残りを返したあと nil、応答待ちの `set*` と順番待ち（`UnisonSync.maxSetsInFlight` = 128）は `SyncError.closed` で戻る（§2.4 / §2.5 と同じ契約）。空の要素名は送らずに `.refused("bad_request")`。
+- **テスト**: Small = `SlotsTests` / `SyncWireTests`（Rust golden `tests/fixtures/wire/sync_*.hex` と byte 一致）/ `ServerStreamTests` / `SlaveTests`。実 QUIC = `SyncLiveTests`（`examples/sync_probe_server.rs` 相手。手順はファイル冒頭）。

@@ -40,15 +40,33 @@ public actor Connection {
     public nonisolated var connectionEvents: AsyncStream<ConnectionEvent> { get }  // reconnect は caller 責務
     public func serverIdentity(timeout: Duration? = .seconds(5)) async throws -> ServerIdentity
     public func openChannel<M: StreamChannelMeta>(_ meta: M, timeout: Duration? = .seconds(5)) async throws -> StreamChannel<M>
+    public func openRawChannel(_ name: String, timeout: Duration? = .seconds(5)) async throws -> RawStreamChannel
     public func openDatagramChannel<M: DatagramChannelMeta>(_ meta: M) async throws -> DatagramChannel<M>
     public func disconnect() async
 }
-public struct StreamChannel<M: StreamChannelMeta>: Sendable {
+public struct StreamChannel<M: StreamChannelMeta>: RawRequestChannel {
     public var events: AsyncStream<M.Event> { get }
     public func request<R: UnisonRequest>(_ req: R, timeout: Duration? = .seconds(30)) async throws -> R.Response
+    public func requestRaw(method: String, payload: Data, timeout: Duration?) async throws -> Data
+    public func close() async
+}
+public struct RawStreamChannel: RawRequestChannel { /* requestRaw / close（payload は byte 列のまま） */ }
+
+// server 起点 stream
+public final class FeedAcceptor: Sendable {
+    public static func register(on: Connection, channel: String) async -> FeedAcceptor
+    public func wait(timeout: Duration? = .seconds(5)) async throws -> ServerStream
+}
+public actor ServerStream {
+    public nonisolated let channel: String
+    public func next() async throws -> Protocol_ProtocolMessage?   // 終わったら nil
+    public func send(_ message: Protocol_ProtocolMessage) async throws
     public func close() async
 }
 ```
+
+`unison::sync` の Slave（`ConnectedSlave` / `Slave` / `Slots`）は
+[`design/sync.md` §3](sync.md#3-swift-slaveunisonsync)。
 
 既定の期限は `UnisonClient.defaultRequestTimeout`（30 秒 = Rust `UnisonChannel` と同じ）/
 `defaultOpenTimeout`（5 秒 = TS `openTimeoutMs` と同じ）/ `defaultIdentityTimeout`（5 秒）。
@@ -113,6 +131,13 @@ reserved channel meta / 定数（`AUTH_CHANNEL_NAME` = `"unison.auth"` / `AUTHEN
 - **event は 256 件まで溜める**（v2.3.0）: 読まれていない event の上限は Rust
   `UnisonChannel` の受信 queue と同じ 256 件で、超えて届いた分は捨てる。`events` は
   途中で読むのをやめても channel を終わらせず、もう一度回せば続きから読める。
+- **server 起点 stream の振り分け**: `Connection` は接続のあいだ accept を
+  回し、先頭 frame の method で振り分ける。`__identity` は `serverIdentity()` へ
+  （呼ぶ時期によらず同じ値）、`FeedAcceptor` で登録した channel 名はその受け口へ、
+  それ以外は閉じる（= Rust `client_accept_bi_loop`）。宣言 frame と同じ chunk に乗った
+  後続の byte は `ServerStream` に引き継ぐ。登録より前に届いた同名の stream は閉じる
+  ので、その stream を開かせる request の前に登録する。接続が切れたら、待っている
+  `wait` は `notConnected` で戻り、渡した `ServerStream` も閉じる。
 - **connection migration**: `NWParameters.multipathServiceType = .handover` を既定で
   設定し、OS に回線変更時の接続継続を依頼する。再接続や QUIC Multipath 拡張の
   導入ではない。圏外や idle timeout を越えた停止からの復旧は引き続き caller 責務。
@@ -133,7 +158,9 @@ reserved channel meta / 定数（`AUTH_CHANNEL_NAME` = `"unison.auth"` / `AUTHEN
 ## 6. 実装状況 / 残り
 
 GA: stream channel（connect / openChannel / request-response / event / identity）+
-connection-level auth（`connect(...credential:)` / `Connection.authenticate`、v1.4.0）。
+connection-level auth（`connect(...credential:)` / `Connection.authenticate`、v1.4.0）+
+server 起点 stream（`FeedAcceptor` / `ServerStream`）と `unison::sync` の Slave（
+`SyncServer` 相手の live `SyncLiveTests` PASS）。
 `unison mock`（quinn）相手の live e2e PASS。待ちの期限・cancel と接続の後始末は
 in-memory（`LifecycleTests`）と実 QUIC（`LifecycleLiveTests`: UDP socket の数、
 server を止めたときの `.disconnected`）の両方で確認する。

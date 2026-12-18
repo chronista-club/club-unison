@@ -91,7 +91,8 @@ enum EchoServerStub {
         rejectOpen: Bool = false,
         pushEvents: [Data] = [],
         silent: Set<String> = [],
-        respond: (@Sendable (String, Data) -> Data?)? = nil
+        respond: (@Sendable (String, Data) -> Data?)? = nil,
+        onRequest: (@Sendable (String, Data) async -> Data?)? = nil
     ) -> Task<Void, Never> {
         Task {
             var reader = FrameReader()
@@ -126,8 +127,12 @@ enum EchoServerStub {
                         resp.id = msg.id
                         resp.method = msg.method
                         resp.msgType = .response
-                        // respond クロージャがあればその応答、 無ければ echo (= 同 payload)。
-                        resp.payload = respond?(msg.method, msg.payload) ?? msg.payload
+                        // onRequest / respond クロージャがあればその応答、 無ければ echo (= 同 payload)。
+                        if let reply = await onRequest?(msg.method, msg.payload) {
+                            resp.payload = reply
+                        } else {
+                            resp.payload = respond?(msg.method, msg.payload) ?? msg.payload
+                        }
                         await sendFrame(stream, resp)
                     }
                 }
@@ -164,6 +169,9 @@ final class StubTransport: ChannelTransport, @unchecked Sendable {
     let pushEvents: [Data]
     let identityJSON: String
     let respond: (@Sendable (String, Data) -> Data?)?
+    private let lock = NSLock()
+    private var identitySent = false
+    private let incoming = PendingStreams()
 
     init(
         rejectOpen: Bool = false,
@@ -183,13 +191,23 @@ final class StubTransport: ChannelTransport, @unchecked Sendable {
         return client
     }
 
+    /// server は identity stream を接続につき 1 本だけ開く。 2 回目以降の accept は
+    /// `close()` まで待つ (= Connection は accept を回し続けるので、 毎回 identity を
+    /// 返すと stream を作り続ける)。
     func acceptStream() async throws -> (any ChannelStream)? {
+        let first = lock.withLock {
+            defer { identitySent = true }
+            return !identitySent
+        }
+        guard first else { return await incoming.pop() }
         let (client, server) = InMemoryPair.make()
         _ = EchoServerStub.serveIdentity(server, json: identityJSON)
         return client
     }
 
-    func close() async {}
+    func close() async {
+        await incoming.finish()
+    }
 }
 
 /// テストから server 端を操作できる transport。 openStream ごとに echo stub を配し、
@@ -203,7 +221,9 @@ final class ControlledTransport: ChannelTransport, @unchecked Sendable {
     private let pushEvents: [Data]
     private let silent: Set<String>
     private let incoming = PendingStreams()
+    private var accepted: [InMemoryStream] = []
     private var closeHandler: (@Sendable (String?) -> Void)?
+    private var requestHandler: (@Sendable (String, Data) async -> Data?)?
 
     init(rejectOpen: Bool = false, pushEvents: [Data] = [], silent: Set<String> = []) {
         self.rejectOpen = rejectOpen
@@ -221,8 +241,37 @@ final class ControlledTransport: ChannelTransport, @unchecked Sendable {
             clients.append(client)
             servers.append(server)
         }
-        _ = EchoServerStub.serve(server, rejectOpen: rejectOpen, pushEvents: pushEvents, silent: silent)
+        let onRequest: @Sendable (String, Data) async -> Data? = { [weak self] method, payload in
+            guard let handler = self?.lock.withLock({ self?.requestHandler }) else { return nil }
+            return await handler(method, payload)
+        }
+        _ = EchoServerStub.serve(
+            server, rejectOpen: rejectOpen, pushEvents: pushEvents, silent: silent, onRequest: onRequest)
         return client
+    }
+
+    /// client が開いた channel の request に、 echo の代わりに返す応答を決める
+    /// (nil を返すと echo)。 応答の前に server 起点 stream を開く、 といった順序も作れる。
+    func onRequest(_ handler: @escaping @Sendable (String, Data) async -> Data?) {
+        lock.withLock { requestHandler = handler }
+    }
+
+    /// server が stream を開き、 `chunks` を 1 つずつ書く (= 1 chunk = client の 1 回の
+    /// receive)。 server 端を返す (= あとから書き足す / 閉じる / 閉じられたかを見る)。
+    @discardableResult
+    func pushServerStream(chunks: [Data]) async -> InMemoryStream {
+        let (client, server) = InMemoryPair.make()
+        lock.withLock { accepted.append(client) }
+        for chunk in chunks {
+            try? await server.send(chunk)
+        }
+        await incoming.push(client)
+        return server
+    }
+
+    /// `pushServerStream` で受けた `index` 本目の stream を、 client 側が閉じたか。
+    func acceptedClosed(_ index: Int) -> Bool {
+        lock.withLock { accepted.indices.contains(index) && accepted[index].closeCount > 0 }
     }
 
     /// server 起点の stream。 `pushIdentity` を呼ぶまで来ない (= identity を送らない server)。
@@ -253,13 +302,42 @@ final class ControlledTransport: ChannelTransport, @unchecked Sendable {
         handler?(reason)
     }
 
+    /// 閉じると、 開いた stream も受けた stream も閉じる (= QUICTransport と同じ)。
     func close() async {
         lock.withLock { closes += 1 }
-        for stream in clientStreams {
+        let acceptedStreams = lock.withLock { accepted }
+        for stream in clientStreams + acceptedStreams {
             await stream.close()
         }
         await incoming.finish()
     }
+}
+
+/// テスト用の PROTOCOL typed frame。
+func protocolFrame(
+    id: UInt64 = 0,
+    method: String,
+    type: Protocol_MessageType = .event,
+    payload: Data = Data()
+) -> Data {
+    var msg = Protocol_ProtocolMessage()
+    msg.id = id
+    msg.method = method
+    msg.msgType = type
+    msg.payload = payload
+    return try! Framing.encodeProtocolFrame(msg)
+}
+
+/// server 起点 stream の宣言 frame (= Rust `open_server_stream`: id 0 / Event / `{}`)。
+func declarationFrame(_ channel: String) -> Data {
+    protocolFrame(method: channel, payload: Data("{}".utf8))
+}
+
+/// identity frame (= Rust `send_identity`)。
+func identityFrame(
+    json: String = #"{"name":"stub","version":"1.0.0","namespace":"test","channels":[]}"#
+) -> Data {
+    protocolFrame(method: "__identity", payload: Data(json.utf8))
 }
 
 struct TestTimedOut: Error {}
