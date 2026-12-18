@@ -120,19 +120,6 @@ public struct Snapshot: Sendable, Equatable {
             throw UnisonError.codec("Snapshot JSON decode 失敗: \(error)")
         }
     }
-
-    func proto() throws -> Sync_SnapshotProto {
-        var proto = Sync_SnapshotProto()
-        proto.life = life
-        proto.slots = slots.keys.sorted().map { name in
-            var entry = Sync_SlotEntryProto()
-            entry.slot = name
-            entry.rev = slots[name]!.rev
-            entry.payload = slots[name]!.payload
-            return entry
-        }
-        return proto
-    }
 }
 
 /// 要素の集まり (= Rust `unison::sync::Slots`)。 I/O も同期の道具も持たない値型。

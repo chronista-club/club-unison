@@ -84,7 +84,9 @@ extension SlotUpdate {
 /// Rust の serde 形 (`{"life","slot","rev","value"}` / `{"error"}`) の JSON を読む。
 ///
 /// `value` は任意の JSON。 payload にはその JSON を byte 列にして入れる (= Rust
-/// `json_value_to_payload`。 key は並べ替え、 `/` は escape しない = serde_json と同じ)。
+/// `json_value_to_payload`)。 key の並べ替えと `/` を escape しない点は serde_json に
+/// 揃えるが、 byte 一致はしない (例: 浮動小数 `0.1` は `0.10000000000000001` になる)。
+/// 値として decode すれば同じものになる。
 enum SyncJSON {
     /// 先頭の空白でない byte が `{` か (= Rust `is_json_object_payload`)。
     static func isObject(_ data: Data) -> Bool {

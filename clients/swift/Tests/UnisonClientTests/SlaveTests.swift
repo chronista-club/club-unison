@@ -70,6 +70,22 @@ private func makeFeed() -> (feed: ServerStream, server: InMemoryStream) {
     return (ServerStream(channel: "feed", stream: client, reader: FrameReader()), server)
 }
 
+extension Snapshot {
+    /// 標準の配り手が `JoinReplyProto` に入れる形 (= Rust `Snapshot::to_proto`)。
+    func proto() throws -> Sync_SnapshotProto {
+        var proto = Sync_SnapshotProto()
+        proto.life = life
+        proto.slots = slots.keys.sorted().map { name in
+            var entry = Sync_SlotEntryProto()
+            entry.slot = name
+            entry.rev = slots[name]!.rev
+            entry.payload = slots[name]!.payload
+            return entry
+        }
+        return proto
+    }
+}
+
 private let initial = Snapshot(life: 1, slots: ["a": SlotState(rev: 1, payload: Data("a1".utf8))])
 
 struct SlaveTests {
@@ -307,6 +323,35 @@ struct SlaveTests {
         // server 側から見て feed は閉じている (= EOF)。
         let eof = try await finishes { try await server.receive() }
         #expect(eof == nil)
+    }
+
+    /// ConnectedSlave を手放しても、 持っている Slave は生きている (= Rust と同じく、
+    /// 出ていくのは Slave を手放したとき)。
+    @Test func slaveOutlivesConnectedSlaveWrapper() async throws {
+        let (feed, server) = makeFeed()
+        let slave = ConnectedSlave.attach(
+            snapshot: initial, controlChannel: MockControl(confirming(rev: 2)), feedStream: feed
+        ).slave
+        try await Task.sleep(for: .milliseconds(20))
+
+        try await server.send(updateFrame("b", rev: 1, "b1"))
+        let changed = try await finishes { await slave.changed() }
+        #expect(changed?.map(\.slot) == ["b"])
+        #expect(await slave.isClosed == false)
+        _ = try await finishes { try await slave.setBytes("a", Data("x".utf8)) }
+    }
+
+    /// Slave を手放すと出ていく: feed を閉じ、 control channel も閉じる。
+    @Test func droppingSlaveLeaves() async throws {
+        let (feed, server) = makeFeed()
+        let control = MockControl(silentUpstream)
+        do {
+            let connected = ConnectedSlave.attach(snapshot: initial, controlChannel: control, feedStream: feed)
+            #expect(await connected.slave.life == 1)
+        }
+        let eof = try await finishes { try await server.receive() }
+        #expect(eof == nil)
+        #expect(await eventually { control.closeCount > 0 })
     }
 
     // MARK: - join (Connection 越し)

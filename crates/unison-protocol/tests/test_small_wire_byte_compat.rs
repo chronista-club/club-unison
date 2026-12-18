@@ -245,7 +245,7 @@ fn rust_frame_round_trips() {
 // 実コードと同じ経路で payload を作る: feed 宣言 = `open_server_stream` と同じ
 // `new_with_json(0, channel, Event, {})`、 Update = `spawn_feed` と同じ
 // `SlotUpdateProto` の buffa encode、 Set / SetReply / JoinReply = 公開の
-// `Encodable<ProtoCodec>`。 Swift の `SyncWireCompatTests` が同じ golden を読む。
+// `Encodable<ProtoCodec>`。 Swift の `SyncWireTests` が同じ golden を読む。
 
 mod sync_wire {
     use super::*;

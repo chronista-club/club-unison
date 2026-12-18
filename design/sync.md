@@ -102,7 +102,7 @@ Swift client（`clients/swift`）は **Slave だけ** を持つ。正本（`Orig
 | `SlotState` / `SlotUpdate` / `Snapshot` | 同名 | 値はエンコード済み `Data`。`decodeJSON`、`Snapshot(protoData:)` / `Snapshot(jsonData:)` |
 | `Slots` | `Slots` | I/O なしの値型。`merge`（同じ代で手元より新しい rev だけ）、`seq` / `changesSince` |
 | `Slave`（actor） | `Slave` | `get` / `snapshot` / `changed()`（読み位置 1 つ）/ `setBytes` / `setJSON` / `setProto` |
-| `ConnectedSlave` | `ConnectedSlave` | `join(connection:)`（標準の `Join`）/ `attach(snapshot:controlChannel:feedStream:)`（独自の `Join` の後）/ `leave()` |
+| `ConnectedSlave` | `ConnectedSlave` | `join(connection:)`（標準の `Join`）/ `attach(snapshot:controlChannel:feedStream:)`（独自の `Join` の後）/ `leave()`。出ていくのは `leave()` か `slave` を手放したとき（Rust の drop と同じ） |
 | `FeedAcceptor` / `ServerStream` | `FeedAcceptor` / `UnisonStream` | server 起点 feed の受け口と、宣言 frame の後続を直読する stream |
 
 - **server 起点 stream の振り分け**: `Connection` は接続のあいだ accept を回し、先頭 frame の method で振り分ける（`__identity` → `serverIdentity()`、登録済みの channel 名 → `FeedAcceptor`、それ以外は閉じる。= Rust `client_accept_bi_loop`）。宣言 frame と後続の `Update` が同じ chunk に乗っても、残りの byte は `ServerStream` に引き継ぐ。`Join` を送る前に `FeedAcceptor` を登録しておけば、応答より先に開かれた feed も取りこぼさない。

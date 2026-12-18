@@ -14,13 +14,16 @@ import SwiftProtobuf
 ///   させる (= feed で届くのを待たずに、 自分の確定値が `get` で見える)。
 ///
 /// 上流から外れたら (feed が終わった / 接続が切れた / `leave`)、 待っている `changed()` は
-/// nil で、 応答を待っている `set*` は `SyncError.closed` で戻る。
+/// nil で、 応答を待っている `set*` は `SyncError.closed` で戻る。 Slave を手放すと出ていく
+/// (= feed を閉じ、 control channel も閉じる。 Rust `Slave` の drop と同じ)。
 public actor Slave {
     private var slots: Slots
     /// `changed()` がどこまで渡したか (= `Slots` の通し番号)。
     private var cursor: UInt64
     private var closed = false
     private let control: any RawRequestChannel
+    /// 変動が届く道。 手放されたら閉じる (= 吸い上げ係は Slave を弱参照で持つ)。
+    private let feed: ServerStream
 
     private var changeWaiters: [(id: UInt64, cont: CheckedContinuation<Void, Never>)] = []
     /// 応答待ちの Set (id → 起こす先と、 request を運ぶ Task)。
@@ -30,11 +33,17 @@ public actor Slave {
     private var permitWaiters: [(id: UInt64, cont: CheckedContinuation<Void, any Error>)] = []
     private var nextID: UInt64 = 0
 
-    init(snapshot: Snapshot, control: any RawRequestChannel) {
+    init(snapshot: Snapshot, control: any RawRequestChannel, feed: ServerStream) {
         let slots = Slots(snapshot: snapshot)
         self.slots = slots
         self.cursor = slots.seq
         self.control = control
+        self.feed = feed
+    }
+
+    deinit {
+        let feed = self.feed
+        Task { await feed.close() }
     }
 
     /// 何代めの Origin の写しか。
@@ -253,24 +262,14 @@ public actor Slave {
 /// 上流の配り手に入っている手元の写し (= Rust `unison::sync::ConnectedSlave`)。
 ///
 /// 裏で feed を吸い上げて `slave` に合流させ続ける。 feed が終わる (配り手が止まった /
-/// 接続が切れた) と `slave` は閉じ、 control channel も閉じる。 `leave()` を呼ぶか、
-/// 手放すと出ていく。 接続 (`Connection`) は呼んだ側のもので、 ここでは閉じない。
-public final class ConnectedSlave: Sendable {
+/// 接続が切れた) と `slave` は閉じ、 control channel も閉じる。 出ていくのは `leave()` を
+/// 呼んだときか、 `slave` を手放したとき (この値を手放しても `slave` は生きている)。
+/// 接続 (`Connection`) は呼んだ側のもので、 ここでは閉じない。
+public struct ConnectedSlave: Sendable {
     /// 手元の写し。
     public let slave: Slave
     private let feed: ServerStream
     private let pump: Task<Void, Never>
-
-    private init(slave: Slave, feed: ServerStream, pump: Task<Void, Never>) {
-        self.slave = slave
-        self.feed = feed
-        self.pump = pump
-    }
-
-    deinit {
-        let feed = self.feed
-        Task { await feed.close() }
-    }
 
     /// `unison::sync` 標準の手順で入る (= Rust `ConnectedSlave::join_with`)。
     ///
@@ -311,9 +310,18 @@ public final class ConnectedSlave: Sendable {
         controlChannel: any RawRequestChannel,
         feedStream: ServerStream
     ) -> ConnectedSlave {
-        let slave = Slave(snapshot: snapshot, control: controlChannel)
-        let pump = Task {
-            await Self.pump(feed: feedStream, into: slave)
+        let slave = Slave(snapshot: snapshot, control: controlChannel, feed: feedStream)
+        // Slave は弱参照で持つ (= 手放されたら deinit が feed を閉じ、 ここも終わる)。
+        let pump = Task { [weak slave] in
+            while let message = try? await feedStream.next() {
+                guard let slave else { break }
+                guard message.msgType == .event, message.method == UnisonSync.updateMethod,
+                      let update = SyncWire.decodeUpdate(message.payload)
+                else { continue }
+                await slave.apply(update)
+            }
+            await slave?.close()
+            await feedStream.close()
             await controlChannel.close()
         }
         return ConnectedSlave(slave: slave, feed: feedStream, pump: pump)
@@ -323,17 +331,5 @@ public final class ConnectedSlave: Sendable {
     public func leave() async {
         await feed.close()
         await pump.value
-    }
-
-    /// feed の `Update` を読み続けて合流させる。 終わったら写しを閉じ、 feed も閉じる。
-    private static func pump(feed: ServerStream, into slave: Slave) async {
-        while let message = try? await feed.next() {
-            guard message.msgType == .event, message.method == UnisonSync.updateMethod,
-                  let update = SyncWire.decodeUpdate(message.payload)
-            else { continue }
-            await slave.apply(update)
-        }
-        await slave.close()
-        await feed.close()
     }
 }
