@@ -73,6 +73,9 @@ struct Ping: UnisonRequest {
 | `__channel:` mux（open frame → open_ack 待ち） | ✅ (in-memory test 済み) |
 | identity handshake / `serverIdentity()` | ✅ (in-memory test 済み) |
 | `StreamChannel.request` / `events` 実配線 | ✅ (request/response + event push、in-memory test 済み) |
+| `openRawChannel` / `requestRaw`（payload を byte 列のまま） | ✅ |
+| server 起点 stream（`FeedAcceptor` / `ServerStream`、accept の振り分け） | ✅ (in-memory test 済み) |
+| `unison::sync` Slave（`ConnectedSlave` / `Slave` / `Slots`） | ✅ (Rust golden と byte 一致、`SyncServer` 相手の **live** 済み。[design/sync.md §3](../../design/sync.md#3-swift-slaveunisonsync)) |
 | **NWProtocolQUIC stream adapter**（`NWMultiplexGroup`/`NWConnectionGroup`） | ✅ (実 quinn 相手の **live e2e** 済み) |
 | `Endpoint.bonjour` discovery | ⬜ TODO |
 | `DatagramChannel.events`(QUIC datagram demux) | ⬜ TODO |
@@ -107,6 +110,15 @@ UNISON_PROBE_BIN=$PWD/target/debug/examples/handover_probe_server \
 swift test --filter LifecycleLive
 ```
 
+`SyncLiveTests` は `unison::sync::SyncServer` 相手に、2 つの Slave（標準の `join` と、club-field 型の手組み `attach`）が互いの `Set` を feed で受け取ること、正本が止まったら閉じることを実 QUIC で確かめる（server は自分で立てる）:
+
+```bash
+cargo build -p club-unison --example sync_probe_server
+UNISON_SYNC_LIVE=1 \
+UNISON_SYNC_PROBE_BIN=$PWD/target/debug/examples/sync_probe_server \
+swift test --filter SyncLive
+```
+
 ## 開発
 
 ### 回線切り替えの実機確認
@@ -123,17 +135,19 @@ swift test          # scaffold smoke test (型 + 純粋ロジック)
 
 ### wire 型の再生成
 
-`protocol.proto` 変更時:
+`protocol.proto` / `sync.proto` 変更時:
 
 ```bash
 protoc \
   --proto_path=../../crates/unison-protocol/proto \
   --swift_out=Sources/UnisonClient/Wire/Generated \
   --swift_opt=Visibility=Public \
-  ../../crates/unison-protocol/proto/protocol.proto
+  ../../crates/unison-protocol/proto/protocol.proto \
+  ../../crates/unison-protocol/proto/sync.proto
 ```
 
-(`protoc-gen-swift` が必要: `brew install swift-protobuf`)
+(`protoc-gen-swift` が必要: `brew install swift-protobuf`。生成物の版を揃えるなら、
+`Package.resolved` の swift-protobuf と同じ版の `protoc-gen-swift` を使う)
 
 ## 責務分割
 

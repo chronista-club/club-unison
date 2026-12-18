@@ -239,3 +239,85 @@ fn rust_frame_round_trips() {
     assert_eq!(restored.msg_type, original.msg_type);
     assert_eq!(restored.payload, original.payload);
 }
+
+// ── unison::sync の wire（Swift `UnisonSync` Slave が読み書きする frame）────────
+//
+// 実コードと同じ経路で payload を作る: feed 宣言 = `open_server_stream` と同じ
+// `new_with_json(0, channel, Event, {})`、 Update = `spawn_feed` と同じ
+// `SlotUpdateProto` の buffa encode、 Set / SetReply / JoinReply = 公開の
+// `Encodable<ProtoCodec>`。 Swift の `SyncWireCompatTests` が同じ golden を読む。
+
+mod sync_wire {
+    use super::*;
+    use ::buffa::Message;
+    use unison::codec::{Encodable, ProtoCodec};
+    use unison::sync::{
+        FEED_CHANNEL, JoinReply, SET, SetReply, SetRequest, SlotState, SlotUpdate, Snapshot,
+        UPDATE, proto,
+    };
+
+    /// golden: server 起点 feed の宣言 frame（`ConnectionContext::open_server_stream`）
+    #[test]
+    fn feed_declaration_frame_matches_golden() {
+        let msg = ProtocolMessage::new_with_json(
+            0,
+            FEED_CHANNEL.to_string(),
+            MessageType::Event,
+            serde_json::json!({}),
+        )
+        .expect("declaration");
+        assert_golden("sync_feed_decl_frame.hex", &encode_protocol_frame(msg));
+    }
+
+    /// golden: feed 上の `Update` event frame（`spawn_feed`）
+    #[test]
+    fn update_frame_matches_golden() {
+        let bytes = proto::SlotUpdateProto {
+            life: 3,
+            slot: "pos".to_string(),
+            rev: 5,
+            payload: br#"{"x":1}"#.to_vec(),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let msg = ProtocolMessage::new_encoded(0, UPDATE.to_string(), MessageType::Event, bytes);
+        assert_golden("sync_update_frame.hex", &encode_protocol_frame(msg));
+    }
+
+    /// golden: control 上の `Set` request frame（`ProtoCodec`）
+    #[test]
+    fn set_request_frame_matches_golden() {
+        let bytes =
+            Encodable::<ProtoCodec>::encode(&SetRequest::from_bytes("pos", br#"{"x":2}"#.to_vec()))
+                .expect("encode");
+        let msg = ProtocolMessage::new_encoded(1, SET.to_string(), MessageType::Request, bytes);
+        assert_golden("sync_set_request_frame.hex", &encode_protocol_frame(msg));
+    }
+
+    /// golden: `Set` の確定応答 frame（`ProtoCodec`）
+    #[test]
+    fn set_reply_frame_matches_golden() {
+        let reply = SetReply::Set(SlotUpdate::from_bytes(3, "pos", 6, br#"{"x":2}"#.to_vec()));
+        let bytes = Encodable::<ProtoCodec>::encode(&reply).expect("encode");
+        let msg = ProtocolMessage::new_encoded(1, SET.to_string(), MessageType::Response, bytes);
+        assert_golden("sync_set_reply_frame.hex", &encode_protocol_frame(msg));
+    }
+
+    /// golden: `Join` の応答 frame（`ProtoCodec`、 slot 2 つ）
+    #[test]
+    fn join_reply_frame_matches_golden() {
+        let mut slots = std::collections::BTreeMap::new();
+        slots.insert(
+            "a".to_string(),
+            SlotState::from_bytes(1, b"\x01\x02".to_vec()),
+        );
+        slots.insert(
+            "pos".to_string(),
+            SlotState::from_bytes(5, br#"{"x":1}"#.to_vec()),
+        );
+        let reply = JoinReply::Joined(Snapshot { life: 3, slots });
+        let bytes = Encodable::<ProtoCodec>::encode(&reply).expect("encode");
+        let msg = ProtocolMessage::new_encoded(1, "Join".to_string(), MessageType::Response, bytes);
+        assert_golden("sync_join_reply_frame.hex", &encode_protocol_frame(msg));
+    }
+}
