@@ -132,11 +132,6 @@ enum SyncJSON {
         return try json(data)
     }
 
-    /// 先頭 byte が `{` か (= 空白を付けない標準の encoder が書いた JSON object)。
-    static func isObject(_ data: Data) -> Bool {
-        data.first == UInt8(ascii: "{")
-    }
-
     static func object(_ data: Data) throws -> [String: Any] {
         guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw UnisonError.codec("JSON object を期待")

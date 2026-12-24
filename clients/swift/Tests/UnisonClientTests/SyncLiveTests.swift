@@ -96,7 +96,7 @@ struct SyncLiveTests {
         let acceptor = await FeedAcceptor.register(on: connB, channel: UnisonSync.feedChannel)
         let control = try await connB.openRawChannel(UnisonSync.controlChannel)
         let joinReply = try await control.requestRaw(method: "Join", payload: Data("{}".utf8))
-        #expect(SyncJSON.isObject(joinReply))
+        #expect(joinReply.first == UInt8(ascii: "{"))
         let snapshot = try Snapshot(jsonData: joinReply)
         #expect(snapshot.life == 7)
         #expect(sameJSON(snapshot.slots["greeting"]?.payload, #"{"text":"hello"}"#))
@@ -118,7 +118,7 @@ struct SyncLiveTests {
         // JSON の Set request → Rust は JSON の SetReply で応える (= club-field の応答の形)。
         let jsonReply = try await control.requestRaw(
             method: "Set", payload: Data(#"{"slot":"j","value":{"k":1}}"#.utf8))
-        #expect(SyncJSON.isObject(jsonReply))
+        #expect(jsonReply.first == UInt8(ascii: "{"))
         let jsonConfirmed = try SyncWire.decodeSetReply(jsonReply)
         #expect(jsonConfirmed.slot == "j" && jsonConfirmed.rev == 1)
         #expect(sameJSON(jsonConfirmed.payload, #"{"k":1}"#))
