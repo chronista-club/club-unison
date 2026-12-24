@@ -85,7 +85,15 @@ enum SyncWire {
         try? SyncJSON.decode(
             data,
             json: SyncJSON.update,
-            proto: { SlotUpdate(proto: try Sync_SlotUpdateProto(serializedBytes: $0)) }
+            proto: { data in
+                // field 1 は varint なので、 `0x0A` (field 1 の LEN) 始まりは変動ではない。
+                // SwiftProtobuf は型の合わない field を読み飛ばすため、 ここで弾く
+                // (= Rust の buffa は decode error にする)。
+                guard data.first != 0x0A else {
+                    throw UnisonError.codec("SlotUpdateProto の field 1 の型が違う")
+                }
+                return SlotUpdate(proto: try Sync_SlotUpdateProto(serializedBytes: data))
+            }
         )
     }
 }
@@ -109,27 +117,19 @@ enum SyncJSON {
     /// `0x0A` は `"\n"` と同じ byte で、 続く長さや中身が `{` になりうる。 先頭 byte で決める:
     ///
     /// - `{`: JSON。 protobuf では field 15 の group 開始 (proto3 に無い) なので紛れない
-    /// - `"\n"` 以外の空白 + `{`: JSON を先に試す。 `sync.proto` にこの tag で始まる message は
-    ///   無いが、 長さしだいで「知らない field だけの protobuf」としても読めてしまう
-    /// - それ以外 (`"\n"` を含む): protobuf を先に試し、 読めないときだけ空白付きの JSON とみなす
+    /// - `"\n"` 以外の空白 + `{`: JSON。 `sync.proto` にこの tag で始まる message は無い。 protobuf は
+    ///   試さない (長さしだいで「知らない field だけの protobuf」として読めてしまう)
+    /// - `"\n"` + `{` (間の空白は可): protobuf を先に試し、 読めなければ JSON
+    /// - それ以外: protobuf
     static func decode<T>(
         _ data: Data, json: (Data) throws -> T, proto: (Data) throws -> T
     ) throws -> T {
-        if isObject(data) { return try json(data) }
         let whitespace: Set<UInt8> = [0x20, 0x09, 0x0A, 0x0C, 0x0D]
         guard data.first(where: { !whitespace.contains($0) }) == UInt8(ascii: "{") else {
             return try proto(data)
         }
-        if data.first == 0x0A {
-            if let value = try? proto(data) { return value }
-            return try json(data)
-        }
-        do {
-            return try json(data)
-        } catch {
-            if let value = try? proto(data) { return value }
-            throw error
-        }
+        if data.first == 0x0A, let value = try? proto(data) { return value }
+        return try json(data)
     }
 
     /// 先頭 byte が `{` か (= 空白を付けない標準の encoder が書いた JSON object)。

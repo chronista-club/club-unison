@@ -873,6 +873,13 @@ async fn replies_use_the_codec_of_the_request() {
         }
     }
 
+    // 型の誤った JSON は、長さしだいで protobuf としても読めるが、断りも JSON で返す
+    for pad in 0..200 {
+        let request = format!(r#" {{"slot":1,"value":"{}"}}"#, "a".repeat(pad));
+        let reply = ask(SET, request.as_bytes()).await;
+        assert_eq!(reply, br#"{"error":"bad_request"}"#, "pad = {pad}");
+    }
+
     let reply = ask(SET, br#"  {"slot":"j","value":7}"#).await;
     assert_eq!(
         serde_json::from_slice::<Value>(&reply).unwrap(),

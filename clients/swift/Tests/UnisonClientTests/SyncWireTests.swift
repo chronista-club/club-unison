@@ -262,6 +262,27 @@ struct SyncWireTests {
         #expect(alsoProto > 0, "曖昧な長さを通っていない")
     }
 
+    /// `SlotUpdateProto` の field 1 は varint なので、 `"\n"` 始まりの変動は常に JSON。
+    @Test func newlineLedJSONUpdateIsDecodedAtEveryLength() {
+        for pad in 0..<300 {
+            let value = String(repeating: "a", count: pad)
+            let wire = Data(("\n" + #"{"life":2,"slot":"s","rev":4,"value":"\#(value)"}"#).utf8)
+            #expect(SyncWire.decodeUpdate(wire)?.slot == "s")
+        }
+    }
+
+    /// 型の誤った空白始まりの JSON が、 protobuf として「読めた」ことにならない。
+    @Test func malformedSpaceLedJSONIsAnErrorAtEveryLength() {
+        for pad in 0..<300 {
+            let value = String(repeating: "a", count: pad)
+            let update = Data(#" {"life":2,"slot":"s","rev":"x","value":"\#(value)"}"#.utf8)
+            #expect(SyncWire.decodeUpdate(update) == nil)
+            #expect(throws: SyncError.self) { _ = try SyncWire.decodeSetReply(update) }
+            let join = Data(#" {"life":"x","slots":{},"p":"\#(value)"}"#.utf8)
+            #expect(throws: UnisonError.self) { _ = try SyncWire.decodeJoinReply(join) }
+        }
+    }
+
     @Test(arguments: ["{", " {bad", "\n{bad"])
     func brokenJSONIsAnError(text: String) {
         let wire = Data(text.utf8)

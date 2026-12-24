@@ -149,38 +149,28 @@ enum PayloadFormat {
 /// `'\n'` と同じ byte で、続く長さや中身が `'{'` になりうるため。先頭 byte で決める:
 ///
 /// - `'{'`: JSON。protobuf では field 15 の group 開始（proto3 に無い）なので紛れない
-/// - `'\n'` 以外の空白 + `{`: JSON を先に試す。`sync.proto` にこの tag で始まる message は無いが、
-///   長さしだいで「知らない field だけの protobuf」としても読めてしまう（例: `0x20 0x7B` = field 4）
-/// - それ以外（`'\n'` を含む）: protobuf を先に試し、読めないときだけ空白付きの JSON とみなす
-///
-/// どちらでも読めなければ、空白の次が `{` なら JSON、そうでなければ protobuf の失敗として返す
+/// - `'\n'` 以外の空白 + `{`: JSON。`sync.proto` にこの tag で始まる message は無い。protobuf は
+///   試さない（長さしだいで「知らない field だけの protobuf」として読めてしまう。例: `0x20 0x7B` = field 4）
+/// - `'\n'` + `{`（間の空白は可）: protobuf を先に試し、読めなければ JSON
+/// - それ以外: protobuf
 fn decode_payload<T>(bytes: &[u8]) -> (PayloadFormat, Result<T, CodecError>)
 where
     T: Decodable<JsonCodec> + Decodable<ProtoCodec>,
 {
-    let json = || <T as Decodable<JsonCodec>>::decode(bytes);
     let proto = || <T as Decodable<ProtoCodec>>::decode(bytes);
 
-    if bytes.first() == Some(&b'{') {
-        return (PayloadFormat::Json, json());
-    }
     if !bytes.trim_ascii_start().starts_with(b"{") {
         return (PayloadFormat::Proto, proto());
     }
-    if bytes.first() == Some(&b'\n') {
-        match proto() {
-            Ok(value) => (PayloadFormat::Proto, Ok(value)),
-            Err(_) => (PayloadFormat::Json, json()),
-        }
-    } else {
-        match json() {
-            Ok(value) => (PayloadFormat::Json, Ok(value)),
-            Err(error) => match proto() {
-                Ok(value) => (PayloadFormat::Proto, Ok(value)),
-                Err(_) => (PayloadFormat::Json, Err(error)),
-            },
-        }
+    if bytes[0] == b'\n'
+        && let Ok(value) = proto()
+    {
+        return (PayloadFormat::Proto, Ok(value));
     }
+    (
+        PayloadFormat::Json,
+        <T as Decodable<JsonCodec>>::decode(bytes),
+    )
 }
 
 /// 要素 1 つの状態。値の正本は連続バイト列 [`Bytes`]（複製は O(1)・no-alloc）。

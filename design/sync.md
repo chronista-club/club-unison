@@ -63,8 +63,8 @@
   - `crates/unison-protocol/proto/sync.proto` で `SlotEntryProto` / `SlotUpdateProto` / `SnapshotProto` / `JoinRequestProto` / `JoinReplyProto` / `SetRequestProto` / `SetReplyProto` を定義し、`build.rs` の `buffa_build` でコンパイルして `unison::sync::proto` に公開する。
   - `spawn_feed` / `pump` および `ConnectedSlave` ↔ `SyncServer` 間の `Join` / `Set` は `ProtoCodec`（`buffa` バイナリ）で直接通信し、`pump` は `SlotUpdateProtoView::decode_view` で zero-copy デコードする。
   - 一方、`UnisonChannel<JsonCodec>` や `unison-mcp` 等の JSON クライアントから `Join` / `Set` が呼ばれた場合も、`decode_payload` がどちらの形式かを判別し、request を読んだ形式で応答する。
-  - **判別の規則**: field 1 の protobuf tag `0x0A` は `'\n'` と同じ byte なので、空白を読み飛ばして `'{'` を探すだけでは取り違える（長さが 123 = `'{'` の要素名など）。先頭 byte が `'{'` なら JSON（proto3 に無い group 開始なので紛れない）。`'\n'` 以外の空白に `{` が続くなら JSON を先に試す。それ以外は protobuf を先に試し、読めないときだけ空白付きの JSON とみなす。
-  - **残る曖昧さ**: `'\n'` で始まる手書きの JSON は、長さがたまたま protobuf としても正しいと protobuf に読まれる。JSON で送る側は、先頭に改行を付けない（標準の encoder は付けない）。
+  - **判別の規則**: field 1 の protobuf tag `0x0A` は `'\n'` と同じ byte なので、空白を読み飛ばして `'{'` を探すだけでは取り違える（長さが 123 = `'{'` の要素名など）。先頭 byte が `'{'` なら JSON（proto3 に無い group 開始なので紛れない）。`'\n'` 以外の空白に `{` が続くときも JSON（`sync.proto` にそう始まる message は無い）。`'\n'` に `{` が続くときは protobuf を先に試し、読めなければ JSON。残りは protobuf。
+  - **残る曖昧さ**: `'\n'` で始まる手書きの JSON の `Set` は、protobuf としても正しい長さだと protobuf に読まれ、断られずに別の名前の要素へ書かれる（全長 125 byte 以上では珍しくない）。JSON で送る側は、先頭に改行を付けない（標準の encoder は付けない）。
 
 ### 2.2 購読者ごとの queue を持たない「新しいものだけ」の畳み込み
 
