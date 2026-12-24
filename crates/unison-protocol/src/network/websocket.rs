@@ -99,9 +99,9 @@ pub const MAX_DATAGRAM_SIZE: usize = 64 * 1024;
 ///
 /// 超えた `STREAM_OPEN` には `STREAM_STOP` と `STREAM_FIN` を返して拒否する
 /// (= 開いた側の write は失敗し、 read は EOF で解ける。 接続は保つ)。
-/// Unison の raw QUIC 設定 (`max_concurrent_bidi_streams = 1000`、 `quic.rs`) に
+/// raw QUIC の [`MAX_CONCURRENT_BIDI_STREAMS`](super::quic::MAX_CONCURRENT_BIDI_STREAMS) (128) に
 /// 揃え、 transport を替えても同時に開ける channel 数が変わらないようにしている。
-pub const MAX_CONCURRENT_PEER_STREAMS: usize = 1000;
+pub const MAX_CONCURRENT_PEER_STREAMS: usize = 128;
 
 /// stream 1 本あたりの未読受信バッファの上限 (byte)。
 ///

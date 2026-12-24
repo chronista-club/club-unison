@@ -284,7 +284,7 @@ sequenceDiagram
 |-----------|-----|------|
 | `max_idle_timeout` | 60 秒 | アイドル接続のタイムアウト |
 | `keep_alive_interval` | 10 秒 | キープアライブ間隔 |
-| `max_concurrent_bidi_streams` | 1000 | 最大同時双方向ストリーム数 |
+| `max_concurrent_bidi_streams` | 128 | 最大同時双方向ストリーム数（= 1 接続で同時に開けるチャネル数の上限。超えた `open` は枠が空くまで待つ） |
 | `initial_rtt` | 100ms | 初期 RTT 推定値 |
 | 最大フレームサイズ | 8MB | `MAX_MESSAGE_SIZE` 定数 |
 

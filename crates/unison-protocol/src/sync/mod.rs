@@ -136,12 +136,41 @@ fn json_value_to_payload(value: &Value) -> Bytes {
     encode_json_bytes(value)
 }
 
-fn is_json_object_payload(bytes: &[u8]) -> bool {
-    bytes
-        .iter()
-        .copied()
-        .find(|b| !b.is_ascii_whitespace())
-        .is_some_and(|b| b == b'{')
+/// wire 上の payload の形式。応答は、request を読んだ形式に揃える
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PayloadFormat {
+    Json,
+    Proto,
+}
+
+/// JSON と protobuf のどちらでも届く payload を読み、読めた形式と一緒に返す。
+///
+/// 先頭の空白を読み飛ばすだけでは判別できない。field 1（length-delimited）の tag `0x0A` は
+/// `'\n'` と同じ byte で、続く長さや中身が `'{'` になりうるため。先頭 byte で決める:
+///
+/// - `'{'`: JSON。protobuf では field 15 の group 開始（proto3 に無い）なので紛れない
+/// - `'\n'` 以外の空白 + `{`: JSON。`sync.proto` にこの tag で始まる message は無い。protobuf は
+///   試さない（長さしだいで「知らない field だけの protobuf」として読めてしまう。例: `0x20 0x7B` = field 4）
+/// - `'\n'` + `{`（間の空白は可）: protobuf を先に試し、読めなければ JSON
+/// - それ以外: protobuf
+fn decode_payload<T>(bytes: &[u8]) -> (PayloadFormat, Result<T, CodecError>)
+where
+    T: Decodable<JsonCodec> + Decodable<ProtoCodec>,
+{
+    let proto = || <T as Decodable<ProtoCodec>>::decode(bytes);
+
+    if !bytes.trim_ascii_start().starts_with(b"{") {
+        return (PayloadFormat::Proto, proto());
+    }
+    if bytes[0] == b'\n'
+        && let Ok(value) = proto()
+    {
+        return (PayloadFormat::Proto, Ok(value));
+    }
+    (
+        PayloadFormat::Json,
+        <T as Decodable<JsonCodec>>::decode(bytes),
+    )
 }
 
 /// 要素 1 つの状態。値の正本は連続バイト列 [`Bytes`]（複製は O(1)・no-alloc）。
@@ -399,6 +428,14 @@ impl<'de> Deserialize<'de> for SlotUpdate {
             rev: helper.rev,
             payload: json_value_to_payload(&helper.value),
         })
+    }
+}
+
+impl Decodable<ProtoCodec> for SlotUpdate {
+    fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        let view = proto::SlotUpdateProtoView::decode_view(bytes)
+            .map_err(|e| CodecError::Decode(e.to_string()))?;
+        Ok(Self::from_proto_view(&view))
     }
 }
 
@@ -1564,16 +1601,16 @@ pub fn spawn_feed<F: FeedSource, C: crate::codec::Codec>(
 
 /// `Set` request メッセージを検証して取り出す（`buffa` バイナリと JSON の両方を受理し、空の要素名は `"bad_request"` で断る）
 pub fn parse_set_request(message: &ProtocolMessage) -> Result<SetRequest, &'static str> {
-    let request = if is_json_object_payload(&message.payload) {
-        <SetRequest as Decodable<JsonCodec>>::decode(&message.payload).map_err(|_| "bad_request")?
-    } else {
-        <SetRequest as Decodable<ProtoCodec>>::decode(&message.payload)
-            .map_err(|_| "bad_request")?
+    decode_set_request(&message.payload).1
+}
+
+fn decode_set_request(payload: &[u8]) -> (PayloadFormat, Result<SetRequest, &'static str>) {
+    let (format, request) = decode_payload::<SetRequest>(payload);
+    let request = match request {
+        Ok(request) if !request.slot.is_empty() => Ok(request),
+        _ => Err("bad_request"),
     };
-    if request.slot.is_empty() {
-        return Err("bad_request");
-    }
-    Ok(request)
+    (format, request)
 }
 
 /// `SyncError` を wire 上の `SetReply` に変換する
@@ -1596,17 +1633,18 @@ pub fn into_set_reply(result: Result<SlotUpdate, SyncError>) -> SetReply {
 async fn send_reply<T, C>(
     channel: &UnisonChannel<C>,
     request: &ProtocolMessage,
+    format: PayloadFormat,
     reply: &T,
 ) -> Result<(), NetworkError>
 where
     T: Encodable<ProtoCodec> + Encodable<JsonCodec>,
     C: crate::codec::Codec,
 {
-    let bytes = if is_json_object_payload(&request.payload) {
-        Encodable::<JsonCodec>::encode(reply).map_err(NetworkError::Codec)?
-    } else {
-        Encodable::<ProtoCodec>::encode(reply).map_err(NetworkError::Codec)?
-    };
+    let bytes = match format {
+        PayloadFormat::Json => Encodable::<JsonCodec>::encode(reply),
+        PayloadFormat::Proto => Encodable::<ProtoCodec>::encode(reply),
+    }
+    .map_err(NetworkError::Codec)?;
     let msg = ProtocolMessage::new_encoded(
         request.id,
         request.method.clone(),
@@ -1634,6 +1672,8 @@ pub async fn serve_sync_channel<T: SyncTarget, C: crate::codec::Codec>(
         };
         let sent = match message.method.as_str() {
             JOIN => {
+                // 中身は無いので、読めなくても断らない。使うのは応答の形式だけ
+                let (format, _) = decode_payload::<JoinRequest>(&message.payload);
                 let reply = if joined.is_some() {
                     JoinReply::Refused {
                         error: "already_joined".into(),
@@ -1659,15 +1699,16 @@ pub async fn serve_sync_channel<T: SyncTarget, C: crate::codec::Codec>(
                         },
                     }
                 };
-                send_reply(&channel, &message, &reply).await
+                send_reply(&channel, &message, format, &reply).await
             }
             SET => {
+                let (format, request) = decode_set_request(&message.payload);
                 let reply = if joined.is_none() {
                     SetReply::Refused {
                         error: "not_joined".into(),
                     }
                 } else {
-                    match parse_set_request(&message) {
+                    match request {
                         Ok(request) => {
                             into_set_reply(target.set_bytes(request.slot, request.payload).await)
                         }
@@ -1676,7 +1717,7 @@ pub async fn serve_sync_channel<T: SyncTarget, C: crate::codec::Codec>(
                         },
                     }
                 };
-                send_reply(&channel, &message, &reply).await
+                send_reply(&channel, &message, format, &reply).await
             }
             other => {
                 tracing::warn!("知らない request: {other}");
@@ -1829,8 +1870,7 @@ where
 
 /// `feed` を吸い上げて `Slave` に流し込む係。
 ///
-/// `buffa` の [`proto::SlotUpdateProtoView::decode_view`] を第一優先で **no-alloc デコード** し、
-/// JSON イベントフレームが来た場合にもフォールバックで対応する。
+/// 変動は `buffa` の [`proto::SlotUpdateProtoView`] で読む。JSON のイベントも受ける（[`decode_payload`]）。
 async fn pump<C: crate::codec::Codec>(
     feed: UnisonStream,
     inlet: Inlet,
@@ -1841,18 +1881,11 @@ async fn pump<C: crate::codec::Codec>(
         tokio::select! {
             frame = feed.recv_frame() => match frame {
                 Ok(message) if message.msg_type == MessageType::Event && message.method == UPDATE => {
-                    let update = if is_json_object_payload(&message.payload) {
-                        serde_json::from_slice::<SlotUpdate>(&message.payload).ok()
-                    } else {
-                        proto::SlotUpdateProtoView::decode_view(&message.payload)
-                            .ok()
-                            .map(|view| SlotUpdate::from_proto_view(&view))
-                    };
-                    match update {
-                        Some(update) => {
+                    match decode_payload::<SlotUpdate>(&message.payload).1 {
+                        Ok(update) => {
                             inlet.apply(&update);
                         }
-                        None => tracing::warn!("読めない Update を捨てた"),
+                        Err(error) => tracing::warn!("読めない Update を捨てた: {error}"),
                     }
                 }
                 Ok(_) => continue,

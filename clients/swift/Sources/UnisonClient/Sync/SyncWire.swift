@@ -4,10 +4,9 @@ import SwiftProtobuf
 /// `unison::sync` の payload の encode / decode。
 ///
 /// 送るのは常に protobuf (`SetRequestProto` / `JoinRequestProto`)。 受けるのは
-/// protobuf と JSON の両方: Rust の配り手は、 先頭の空白でない byte が `{` の payload を
-/// JSON とみなす (`is_json_object_payload`)。 `unison::sync::SyncServer` は request と
-/// 同じ codec で応え、 club-field は `Join` / `Set` に JSON で応える。 feed の `Update` も
-/// 同じ規則で両方を読む (= Rust `pump`)。
+/// protobuf と JSON の両方で、 見分け方は `SyncJSON.decode` (= Rust `decode_payload`)。
+/// `unison::sync::SyncServer` は request と同じ codec で応え、 club-field は
+/// `Join` / `Set` に JSON で応える。 feed の `Update` も同じ規則で両方を読む (= Rust `pump`)。
 enum SyncWire {
     static func encodeJoinRequest() throws -> Data {
         try Sync_JoinRequestProto().serializedData()
@@ -20,58 +19,82 @@ enum SyncWire {
         return try request.serializedData()
     }
 
+    /// 応答の中身。 断りも「読めた」うちに入る (= もう一方の形式で読み直さない)。
+    private enum Reply<Value> {
+        case accepted(Value)
+        case refused(String)
+
+        func get() throws -> Value {
+            switch self {
+            case let .accepted(value): return value
+            case let .refused(reason): throw SyncError.refused(reason)
+            }
+        }
+    }
+
     /// `Join` の応答。 断られたら `SyncError.refused`、 読めなければ `UnisonError.codec`。
     static func decodeJoinReply(_ data: Data) throws -> Snapshot {
-        if SyncJSON.isObject(data) {
-            if let error = try SyncJSON.refusal(data) { throw SyncError.refused(error) }
-            return try Snapshot(jsonData: data)
-        }
-        let reply: Sync_JoinReplyProto
+        let reply: Reply<Snapshot>
         do {
-            reply = try Sync_JoinReplyProto(serializedBytes: data)
+            reply = try SyncJSON.decode(
+                data,
+                json: { data in
+                    if let error = try SyncJSON.refusal(data) { return .refused(error) }
+                    return .accepted(try Snapshot(jsonData: data))
+                },
+                proto: { data in
+                    let reply = try Sync_JoinReplyProto(serializedBytes: data)
+                    guard reply.error.isEmpty else { return .refused(reply.error) }
+                    // snapshot が無い応答は空の状態 (= Rust `unwrap_or_default`)。
+                    return .accepted(Snapshot(proto: reply.snapshot))
+                }
+            )
         } catch {
-            throw UnisonError.codec("JoinReplyProto decode 失敗: \(error)")
+            throw UnisonError.codec("JoinReply decode 失敗: \(error)")
         }
-        guard reply.error.isEmpty else { throw SyncError.refused(reply.error) }
-        // snapshot が無い応答は空の状態 (= Rust `unwrap_or_default`)。
-        return Snapshot(proto: reply.snapshot)
+        return try reply.get()
     }
 
     /// `Set` の応答。 断られたら `SyncError.refused`、 読めなければ `SyncError.unreachable`。
     static func decodeSetReply(_ data: Data) throws -> SlotUpdate {
-        if SyncJSON.isObject(data) {
-            let refusal: String?
-            do {
-                refusal = try SyncJSON.refusal(data)
-            } catch {
-                throw SyncError.unreachable("SetReply JSON decode 失敗: \(error)")
-            }
-            if let refusal { throw SyncError.refused(refusal) }
-            guard let update = SyncJSON.update(data) else {
-                throw SyncError.unreachable("SetReply JSON decode 失敗")
-            }
-            return update
-        }
-        let reply: Sync_SetReplyProto
+        let reply: Reply<SlotUpdate>
         do {
-            reply = try Sync_SetReplyProto(serializedBytes: data)
+            reply = try SyncJSON.decode(
+                data,
+                json: { data in
+                    if let error = try SyncJSON.refusal(data) { return .refused(error) }
+                    return .accepted(try SyncJSON.update(data))
+                },
+                proto: { data in
+                    let reply = try Sync_SetReplyProto(serializedBytes: data)
+                    guard reply.error.isEmpty else { return .refused(reply.error) }
+                    guard reply.hasUpdate else {
+                        throw UnisonError.codec("SetReplyProto に SlotUpdate が無い")
+                    }
+                    return .accepted(SlotUpdate(proto: reply.update))
+                }
+            )
         } catch {
-            throw SyncError.unreachable("SetReplyProto decode 失敗: \(error)")
+            throw SyncError.unreachable("SetReply decode 失敗: \(error)")
         }
-        guard reply.error.isEmpty else { throw SyncError.refused(reply.error) }
-        guard reply.hasUpdate else {
-            throw SyncError.unreachable("SetReplyProto に SlotUpdate が無い")
-        }
-        return SlotUpdate(proto: reply.update)
+        return try reply.get()
     }
 
     /// feed の `Update` event。 読めなければ nil (= Rust と同じく捨てる)。
     static func decodeUpdate(_ data: Data) -> SlotUpdate? {
-        if SyncJSON.isObject(data) {
-            return SyncJSON.update(data)
-        }
-        guard let proto = try? Sync_SlotUpdateProto(serializedBytes: data) else { return nil }
-        return SlotUpdate(proto: proto)
+        try? SyncJSON.decode(
+            data,
+            json: SyncJSON.update,
+            proto: { data in
+                // field 1 は varint なので、 `0x0A` (field 1 の LEN) 始まりは変動ではない。
+                // SwiftProtobuf は型の合わない field を読み飛ばすため、 ここで弾く
+                // (= Rust の buffa は decode error にする)。
+                guard data.first != 0x0A else {
+                    throw UnisonError.codec("SlotUpdateProto の field 1 の型が違う")
+                }
+                return SlotUpdate(proto: try Sync_SlotUpdateProto(serializedBytes: data))
+            }
+        )
     }
 }
 
@@ -88,10 +111,25 @@ extension SlotUpdate {
 /// 揃えるが、 byte 一致はしない (例: 浮動小数 `0.1` は `0.10000000000000001` になる)。
 /// 値として decode すれば同じものになる。
 enum SyncJSON {
-    /// 先頭の空白でない byte が `{` か (= Rust `is_json_object_payload`)。
-    static func isObject(_ data: Data) -> Bool {
+    /// JSON と protobuf のどちらでも届く payload を読む (= Rust `decode_payload`)。
+    ///
+    /// 先頭の空白を読み飛ばすだけでは判別できない。 field 1 (length-delimited) の tag
+    /// `0x0A` は `"\n"` と同じ byte で、 続く長さや中身が `{` になりうる。 先頭 byte で決める:
+    ///
+    /// - `{`: JSON。 protobuf では field 15 の group 開始 (proto3 に無い) なので紛れない
+    /// - `"\n"` 以外の空白 + `{`: JSON。 `sync.proto` にこの tag で始まる message は無い。 protobuf は
+    ///   試さない (長さしだいで「知らない field だけの protobuf」として読めてしまう)
+    /// - `"\n"` + `{` (間の空白は可): protobuf を先に試し、 読めなければ JSON
+    /// - それ以外: protobuf
+    static func decode<T>(
+        _ data: Data, json: (Data) throws -> T, proto: (Data) throws -> T
+    ) throws -> T {
         let whitespace: Set<UInt8> = [0x20, 0x09, 0x0A, 0x0C, 0x0D]
-        return data.first { !whitespace.contains($0) } == UInt8(ascii: "{")
+        guard data.first(where: { !whitespace.contains($0) }) == UInt8(ascii: "{") else {
+            return try proto(data)
+        }
+        if data.first == 0x0A, let value = try? proto(data) { return value }
+        return try json(data)
     }
 
     static func object(_ data: Data) throws -> [String: Any] {
@@ -115,16 +153,14 @@ enum SyncJSON {
         return error
     }
 
-    static func update(_ data: Data) -> SlotUpdate? {
+    static func update(_ data: Data) throws -> SlotUpdate {
         struct Head: Decodable {
             let life: UInt64
             let slot: String
             let rev: UInt64
         }
-        guard let head = try? JSONDecoder().decode(Head.self, from: data),
-              let object = try? object(data),
-              let payload = try? bytes(object["value"])
-        else { return nil }
+        let head = try JSONDecoder().decode(Head.self, from: data)
+        let payload = try bytes(try object(data)["value"])
         return SlotUpdate(life: head.life, slot: head.slot, rev: head.rev, payload: payload)
     }
 }

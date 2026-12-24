@@ -23,6 +23,14 @@ use super::{NetworkError, ProtocolMessage, context::ConnectionContext, server::P
 use super::addr::{resolve_socket_addr, sni_server_name};
 use super::stream::UnisonStream;
 
+/// peer が 1 接続で同時に開いておける双方向 stream 数の上限 (= client / server 共通)。
+///
+/// channel 1 本 = stream 1 本なので、 同時に開ける channel 数の上限でもある。 超えた側の
+/// `open_bi` は、 既存の stream が閉じて枠が空くまで待つ。 WebSocket Mux の
+/// [`MAX_CONCURRENT_PEER_STREAMS`](super::websocket::MAX_CONCURRENT_PEER_STREAMS) も
+/// この値に揃える。
+pub const MAX_CONCURRENT_BIDI_STREAMS: u32 = 128;
+
 /// QUIC client implementation
 pub struct QuicClient {
     endpoint: Mutex<Option<Endpoint>>,
@@ -127,7 +135,7 @@ impl QuicClient {
             .max_idle_timeout(Some(std::time::Duration::from_secs(60).try_into().unwrap()));
         transport_config.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
         transport_config.max_concurrent_uni_streams(0u32.into());
-        transport_config.max_concurrent_bidi_streams(1000u32.into());
+        transport_config.max_concurrent_bidi_streams(MAX_CONCURRENT_BIDI_STREAMS.into());
         transport_config.initial_rtt(std::time::Duration::from_millis(100));
         // v0.9.0: enable QUIC datagrams (= unreliable / unordered, ≤MTU). Used by
         // [`QuicClient::send_datagram`] / [`QuicClient::recv_datagram`] for high-
@@ -504,7 +512,7 @@ impl QuicServer {
             .max_idle_timeout(Some(std::time::Duration::from_secs(60).try_into().unwrap()));
         transport_config.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
         transport_config.max_concurrent_uni_streams(0u32.into());
-        transport_config.max_concurrent_bidi_streams(1000u32.into());
+        transport_config.max_concurrent_bidi_streams(MAX_CONCURRENT_BIDI_STREAMS.into());
         transport_config.initial_rtt(std::time::Duration::from_millis(100));
         // v0.9.0: enable QUIC datagrams (= same as client side、 server-initiated
         // broadcast 用 e.g. 3DCG transform sync from server)

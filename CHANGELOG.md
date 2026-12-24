@@ -20,10 +20,12 @@
 
 ### Fixed
 
+- `unison::sync`（Rust / Swift）: 正しい protobuf の payload を JSON と取り違えることがあったのを修正。field 1 の tag `0x0A` が改行と同じ byte なので、要素名や埋め込み message の長さが 123 byte のときや、`{` で始まる要素名のときに、断られる・読めない・別の要素を書き換えることがあった。判別の規則は `design/sync.md` §2.1。
 - TS SDK: `WebTransportConnection.events()` で `connected` を受け取った直後に接続が閉じると、終端 event が届かず購読が永久に待つ競合を修正。
 
 ### Changed
 
+- 1 接続で peer が同時に開いておける双方向 stream の上限を 1000 から **128** に下げた（raw QUIC の client / server、WebSocket Mux の Rust / TypeScript で共通）。超えた分は、raw QUIC では枠が空くまで待ち、WebSocket Mux では拒否される。定数 `network::quic::MAX_CONCURRENT_BIDI_STREAMS` を追加。
 - Ruby native extension を `club-unison 2.5.0` に上げ、依存の floor も 2.5.0 に更新（`ring` 依存を外し `aws-lc-rs` / `X25519MLKEM768` + `rustls 0.23.48` へ統一）。
 - `rmcp` の最小バージョンを `3.12` に引き上げ、全ワークスペースから `chrono` が外れたことに伴い `deny.toml` の `RUSTSEC-2026-0543` 例外を撤去。
 
