@@ -62,7 +62,9 @@
 - **Wire の `buffa` バイナリ化と JSON フォールバック**:
   - `crates/unison-protocol/proto/sync.proto` で `SlotEntryProto` / `SlotUpdateProto` / `SnapshotProto` / `JoinRequestProto` / `JoinReplyProto` / `SetRequestProto` / `SetReplyProto` を定義し、`build.rs` の `buffa_build` でコンパイルして `unison::sync::proto` に公開する。
   - `spawn_feed` / `pump` および `ConnectedSlave` ↔ `SyncServer` 間の `Join` / `Set` は `ProtoCodec`（`buffa` バイナリ）で直接通信し、`pump` は `SlotUpdateProtoView::decode_view` で zero-copy デコードする。
-  - 一方、`UnisonChannel<JsonCodec>` や `unison-mcp` 等の JSON クライアントから `Join` / `Set` が呼ばれた場合も、先頭バイト判定（JSON の `'{'` vs protobuf tag）により JSON でもそのまま透過的に応答できる両刀設計になっている。
+  - 一方、`UnisonChannel<JsonCodec>` や `unison-mcp` 等の JSON クライアントから `Join` / `Set` が呼ばれた場合も、`decode_payload` がどちらの形式かを判別し、request を読んだ形式で応答する。
+  - **判別の規則**: field 1 の protobuf tag `0x0A` は `'\n'` と同じ byte なので、空白を読み飛ばして `'{'` を探すだけでは取り違える（長さが 123 = `'{'` の要素名など）。先頭 byte が `'{'` なら JSON（proto3 に無い group 開始なので紛れない）。`'\n'` 以外の空白に `{` が続くなら JSON を先に試す。それ以外は protobuf を先に試し、読めないときだけ空白付きの JSON とみなす。
+  - **残る曖昧さ**: `'\n'` で始まる手書きの JSON は、長さがたまたま protobuf としても正しいと protobuf に読まれる。JSON で送る側は、先頭に改行を付けない（標準の encoder は付けない）。
 
 ### 2.2 購読者ごとの queue を持たない「新しいものだけ」の畳み込み
 
@@ -106,6 +108,6 @@ Swift client（`clients/swift`）は **Slave だけ** を持つ。正本（`Orig
 | `FeedAcceptor` / `ServerStream` | `FeedAcceptor` / `UnisonStream` | server 起点 feed の受け口と、宣言 frame の後続を直読する stream |
 
 - **server 起点 stream の振り分け**: `Connection` は接続のあいだ accept を回し、先頭 frame の method で振り分ける（`__identity` → `serverIdentity()`、登録済みの channel 名 → `FeedAcceptor`、それ以外は閉じる。= Rust `client_accept_bi_loop`）。宣言 frame と後続の `Update` が同じ chunk に乗っても、残りの byte は `ServerStream` に引き継ぐ。`Join` を送る前に `FeedAcceptor` を登録しておけば、応答より先に開かれた feed も取りこぼさない。
-- **codec**: 送るのは protobuf（`JoinRequestProto` / `SetRequestProto`）。受けるのは protobuf と JSON の両方で、先頭の空白でない byte が `{` なら JSON（= Rust `is_json_object_payload`）。club-field は `Join` / `Set` に JSON で応え（`Join` の応答は名札付きの `FieldSnapshot`。`Snapshot(jsonData:)` は余分な key を無視する）、`SyncServer` は request と同じ codec で応える。JSON の `value` は JSON の byte 列として payload に入る。
+- **codec**: 送るのは protobuf（`JoinRequestProto` / `SetRequestProto`）。受けるのは protobuf と JSON の両方で、見分け方は Rust の `decode_payload` と同じ（§2.1 の判別の規則）。club-field は `Join` / `Set` に JSON で応え（`Join` の応答は名札付きの `FieldSnapshot`。`Snapshot(jsonData:)` は余分な key を無視する）、`SyncServer` は request と同じ codec で応える。JSON の `value` は JSON の byte 列として payload に入る。
 - **待ちは必ず戻る**: feed が終わる（配り手が止まった / 接続が切れた / `leave()`）と、待っている `changed()` は残りを返したあと nil、応答待ちの `set*` と順番待ち（`UnisonSync.maxSetsInFlight` = 128）は `SyncError.closed` で戻る（§2.4 / §2.5 と同じ契約）。空の要素名は送らずに `.refused("bad_request")`。
 - **テスト**: Small = `SlotsTests` / `SyncWireTests`（Rust golden `tests/fixtures/wire/sync_*.hex` と byte 一致）/ `ServerStreamTests` / `SlaveTests`。実 QUIC = `SyncLiveTests`（`examples/sync_probe_server.rs` 相手。手順はファイル冒頭）。

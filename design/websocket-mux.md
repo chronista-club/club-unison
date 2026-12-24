@@ -103,9 +103,9 @@ WebSocket (= TCP 1 本) には stream 単位の flow control が無い。 方針
 | `MAX_MUX_FRAME_SIZE` | 1 MiB | protocol violation |
 | 送信 chunk (`MAX_DATA_CHUNK`) | 64 KiB | 大きな write はこの単位に分割 (= 他 stream の frame が間に入る) |
 | `MAX_DATAGRAM_SIZE` | 64 KiB | 送信は `Err`、 受信は破棄 |
-| `MAX_CONCURRENT_PEER_STREAMS` | 1000 | その `STREAM_OPEN` に `STREAM_STOP` + `STREAM_FIN` を返して拒否 (= 相手の write は失敗・read は EOF、 接続は保つ)。 Unison raw QUIC の `max_concurrent_bidi_streams` と同値 |
+| `MAX_CONCURRENT_PEER_STREAMS` | 128 | その `STREAM_OPEN` に `STREAM_STOP` + `STREAM_FIN` を返して拒否 (= 相手の write は失敗・read は EOF、 接続は保つ)。 Unison raw QUIC の `max_concurrent_bidi_streams` と同値 |
 | `STREAM_RECV_BUFFER_LIMIT` | 16 MiB / stream | その stream だけ reset (= read がエラー、 相手へ `STREAM_STOP`) |
-| `CONNECTION_RECV_BUFFER_LIMIT` (接続全体の未読受信、 Rust・TS) | 64 MiB | 接続を閉じる (= stream 上限だけでは 1000 本 × 16 MiB まで溜められるため) |
+| `CONNECTION_RECV_BUFFER_LIMIT` (接続全体の未読受信、 Rust・TS) | 64 MiB | 接続を閉じる (= stream 上限だけでは 128 本 × 16 MiB (2 GiB) まで溜められるため) |
 | 送信キュー (Rust) | 1 MiB | write が待つ (= backpressure)。 datagram は捨てる |
 | 未送出の制御 frame (Rust、 `OPEN` / `FIN` / `STOP`) | 65536 件 | 接続を閉じる (= peer が受信を止めたまま `OPEN` → `FIN` を繰り返す攻撃で応答が溜まり続けない) |
 | `bufferedAmount` (TS) | 1 MiB | write が待つ / datagram は捨てる |

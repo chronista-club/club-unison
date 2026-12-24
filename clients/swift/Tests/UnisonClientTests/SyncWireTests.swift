@@ -179,4 +179,94 @@ struct SyncWireTests {
             _ = try SyncWire.decodeJoinReply(Data(#"{"error":"stopped"}"#.utf8))
         }
     }
+
+    // MARK: - JSON / protobuf の判別 (field 1 の tag `0x0A` は "\n" と同じ byte)
+
+    /// 埋め込み `SnapshotProto` がちょうど 123 byte (= 長さの varint が `{`)。
+    @Test func protoJoinReplyWith123ByteSnapshotIsNotJSON() throws {
+        var entry = Sync_SlotEntryProto()
+        entry.slot = "s"
+        entry.rev = 1
+        entry.payload = Data(repeating: 7, count: 112)
+        var reply = Sync_JoinReplyProto()
+        reply.snapshot.life = 1
+        reply.snapshot.slots = [entry]
+        let wire = try reply.serializedData()
+        #expect(wire.prefix(2) == Data([0x0A, 0x7B]))
+
+        let snapshot = try SyncWire.decodeJoinReply(wire)
+        #expect(snapshot == Snapshot(life: 1, slots: ["s": SlotState(rev: 1, payload: entry.payload)]))
+    }
+
+    private func setReply(slot: String, payload: Data) throws -> Data {
+        var reply = Sync_SetReplyProto()
+        reply.update.life = 1
+        reply.update.slot = slot
+        reply.update.rev = 1
+        reply.update.payload = payload
+        return try reply.serializedData()
+    }
+
+    /// 埋め込み `SlotUpdateProto` がちょうど 123 byte。
+    @Test func protoSetReplyWith123ByteUpdateIsNotJSON() throws {
+        let payload = Data(repeating: 7, count: 114)
+        let wire = try setReply(slot: "s", payload: payload)
+        #expect(wire.prefix(2) == Data([0x0A, 0x7B]))
+        #expect(try SyncWire.decodeSetReply(wire) == SlotUpdate(life: 1, slot: "s", rev: 1, payload: payload))
+    }
+
+    @Test func protoSetReplyWithBraceSlotIsNotJSON() throws {
+        let wire = try setReply(slot: "{123456789", payload: Data([1]))
+        #expect(try SyncWire.decodeSetReply(wire)
+            == SlotUpdate(life: 1, slot: "{123456789", rev: 1, payload: Data([1])))
+    }
+
+    /// life = 10 (`[0x08, 0x0A, ...]`) と、 life = 0 で field 2 (`0x12`) から始まる変動。
+    @Test(arguments: [UInt64(0), 10, 123])
+    func protoUpdateIsDecoded(life: UInt64) throws {
+        for slot in ["{123456789", String(repeating: "s", count: 123)] {
+            var proto = Sync_SlotUpdateProto()
+            proto.life = life
+            proto.slot = slot
+            proto.rev = 1
+            let update = SyncWire.decodeUpdate(try proto.serializedData())
+            #expect(update == SlotUpdate(life: life, slot: slot, rev: 1, payload: Data()))
+        }
+    }
+
+    @Test(arguments: ["", " ", "\n", "\r\n", "\t", "\n\n  "])
+    func jsonWithLeadingWhitespaceIsDecoded(lead: String) throws {
+        let update = Data((lead + #"{"life":2,"slot":"s","rev":4,"value":1}"#).utf8)
+        #expect(SyncWire.decodeUpdate(update)?.rev == 4)
+        #expect(try SyncWire.decodeSetReply(update).rev == 4)
+        let join = Data((lead + #"{"life":2,"slots":{}}"#).utf8)
+        #expect(try SyncWire.decodeJoinReply(join) == Snapshot(life: 2, slots: [:]))
+        let refused = Data((lead + #"{"error":"stopped"}"#).utf8)
+        #expect(throws: SyncError.refused("stopped")) { _ = try SyncWire.decodeSetReply(refused) }
+        #expect(throws: SyncError.refused("stopped")) { _ = try SyncWire.decodeJoinReply(refused) }
+    }
+
+    /// 空白始まりの JSON は、 長さしだいで「知らない field だけの protobuf」としても読める
+    /// (`0x20 0x7B` = field 4 の varint)。 どの長さでも JSON として読むこと。
+    @Test func spaceLedJSONIsDecodedAtEveryLength() throws {
+        var alsoProto = 0
+        for pad in 0..<200 {
+            let value = String(repeating: "a", count: pad)
+            let wire = Data(#" {"life":2,"slot":"s","rev":4,"value":"\#(value)"}"#.utf8)
+            if (try? Sync_SlotUpdateProto(serializedBytes: wire)) != nil { alsoProto += 1 }
+            #expect(SyncWire.decodeUpdate(wire)?.slot == "s")
+            #expect(try SyncWire.decodeSetReply(wire).slot == "s")
+            let join = Data(#" {"life":2,"slots":{"s":{"rev":1,"value":"\#(value)"}}}"#.utf8)
+            #expect(try SyncWire.decodeJoinReply(join).slots["s"]?.rev == 1)
+        }
+        #expect(alsoProto > 0, "曖昧な長さを通っていない")
+    }
+
+    @Test(arguments: ["{", " {bad", "\n{bad"])
+    func brokenJSONIsAnError(text: String) {
+        let wire = Data(text.utf8)
+        #expect(SyncWire.decodeUpdate(wire) == nil)
+        #expect(throws: SyncError.self) { _ = try SyncWire.decodeSetReply(wire) }
+        #expect(throws: UnisonError.self) { _ = try SyncWire.decodeJoinReply(wire) }
+    }
 }

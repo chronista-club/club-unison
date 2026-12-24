@@ -15,11 +15,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
+use unison::codec::{Decodable, Encodable, ProtoCodec};
+use unison::network::{MessageType, ProtocolMessage as NetworkMessage};
 use unison::parser::SchemaParser;
 use unison::proto::{MessageType as ProtoMsgType, ProtocolMessage, ProtocolMessageView};
 use unison::sync::{
-    CONTROL_CHANNEL, FEED_CHANNEL, Origin, Relay, SYNC_KDL, SetFuture, Slave, SlotState,
-    SlotUpdate, Slots, Snapshot, SyncError, Upstream,
+    CONTROL_CHANNEL, FEED_CHANNEL, JoinReply, Origin, Relay, SET, SYNC_KDL, SetFuture, SetReply,
+    SetRequest, Slave, SlotState, SlotUpdate, Slots, Snapshot, SyncError, Upstream,
+    parse_set_request,
 };
 
 struct CountingAllocator;
@@ -836,4 +839,117 @@ async fn bytes_and_typed_json_roundtrip() {
     let (rev, got): (u64, LightConfig) = origin.get_json("light").unwrap().unwrap();
     assert_eq!(rev, 1);
     assert_eq!(got, cfg);
+}
+
+// ── JSON / protobuf の判別（field 1 の tag `0x0A` は `'\n'` と同じ byte）──────
+
+fn set_message(payload: Vec<u8>) -> NetworkMessage {
+    NetworkMessage::new_encoded(1, SET.to_string(), MessageType::Request, payload)
+}
+
+fn proto_set(slot: &str, payload: &'static [u8]) -> Vec<u8> {
+    Encodable::<ProtoCodec>::encode(&SetRequest::from_bytes(slot, payload)).unwrap()
+}
+
+/// 長さの varint が `'{'` (`0x7B` = 123) になる要素名
+#[test]
+fn proto_set_with_123_byte_slot_is_not_json() {
+    let slot = "s".repeat(123);
+    let wire = proto_set(&slot, b"v");
+    assert_eq!(wire[..2], [0x0A, b'{']);
+    let request = parse_set_request(&set_message(wire)).unwrap();
+    assert_eq!(request, SetRequest::from_bytes(slot, &b"v"[..]));
+}
+
+/// 長さの varint が空白と同じ byte になり、要素名が `'{'` で始まる
+#[test]
+fn proto_set_with_brace_slot_and_whitespace_length_is_not_json() {
+    for len in [9usize, 10, 12, 13, 32] {
+        let slot = format!("{{{}", "1".repeat(len - 1));
+        let request = parse_set_request(&set_message(proto_set(&slot, b"v"))).unwrap();
+        assert_eq!(request.slot, slot);
+        assert_eq!(request.payload, &b"v"[..]);
+    }
+}
+
+/// wire 全体が、空白付きの正しい JSON にも見える（`"\n {...}"`）
+#[test]
+fn proto_set_whose_wire_is_also_valid_json_stays_proto() {
+    let slot = r#"{"slot":"x","value":null,"p":12}"#;
+    assert_eq!(slot.len(), 32);
+    let wire = proto_set(slot, b"");
+    assert!(serde_json::from_slice::<SetRequest>(&wire).is_ok());
+    let request = parse_set_request(&set_message(wire)).unwrap();
+    assert_eq!(request, SetRequest::from_bytes(slot, &b""[..]));
+}
+
+#[test]
+fn json_set_with_leading_whitespace_is_accepted() {
+    for lead in ["", " ", "\n", "\r\n", "\t", "\n\n  "] {
+        let json = format!(r#"{lead}{{"slot":"x","value":{{"a":1}}}}"#);
+        let request = parse_set_request(&set_message(json.into_bytes())).unwrap();
+        assert_eq!(request.slot, "x");
+        assert_eq!(request.value(), json!({"a": 1}), "{lead:?}");
+    }
+}
+
+/// 空白始まりの JSON は、長さしだいで「知らない field だけの protobuf」としても読める。
+/// `0x20 0x7B` = field 4 の varint、`"s` = field 4 の 115 byte。どの長さでも JSON として読むこと
+#[test]
+fn space_led_json_set_is_accepted_at_every_length() {
+    let mut also_proto = 0;
+    for pad in 0..200 {
+        let value = "a".repeat(pad);
+        let wire = format!(r#" {{"slot":"x","value":"{value}"}}"#).into_bytes();
+        also_proto += usize::from(<SetRequest as Decodable<ProtoCodec>>::decode(&wire).is_ok());
+        let request = parse_set_request(&set_message(wire)).unwrap();
+        assert_eq!(request.slot, "x");
+        assert_eq!(request.value(), json!(value));
+    }
+    assert!(also_proto > 0, "曖昧な長さを通っていない");
+}
+
+#[test]
+fn broken_set_requests_are_bad_request() {
+    for wire in [
+        &b""[..],
+        b"{",
+        b" {bad",
+        b"\n{bad",
+        b"\xff\xff",
+        br#"{"slot":"","value":1}"#,
+    ] {
+        assert_eq!(
+            parse_set_request(&set_message(wire.to_vec())),
+            Err("bad_request")
+        );
+    }
+}
+
+/// 埋め込み message がちょうど 123 byte の応答（`[0x0A, 0x7B, ...]`）と変動
+#[test]
+fn proto_replies_with_123_byte_submessage_roundtrip() {
+    // SlotUpdateProto: life(2) + slot(3) + rev(2) + payload(2 + 114) = 123
+    let update = SlotUpdate::from_bytes(1, "s", 1, vec![7u8; 114]);
+    let wire = Encodable::<ProtoCodec>::encode(&SetReply::Set(update.clone())).unwrap();
+    assert_eq!(wire[..2], [0x0A, b'{']);
+    match <SetReply as Decodable<ProtoCodec>>::decode(&wire).unwrap() {
+        SetReply::Set(got) => assert_eq!(got, update),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(wire.len(), 2 + 123);
+    let got = <SlotUpdate as Decodable<ProtoCodec>>::decode(&wire[2..]).unwrap();
+    assert_eq!(got, update);
+
+    // SnapshotProto: life(2) + entry(2 + slot(3) + rev(2) + payload(2 + 112)) = 123
+    let snapshot = Snapshot {
+        life: 1,
+        slots: BTreeMap::from([("s".to_string(), SlotState::from_bytes(1, vec![7u8; 112]))]),
+    };
+    let wire = Encodable::<ProtoCodec>::encode(&JoinReply::Joined(snapshot.clone())).unwrap();
+    assert_eq!(wire[..2], [0x0A, b'{']);
+    match <JoinReply as Decodable<ProtoCodec>>::decode(&wire).unwrap() {
+        JoinReply::Joined(got) => assert_eq!(got, snapshot),
+        other => panic!("{other:?}"),
+    }
 }

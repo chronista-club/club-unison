@@ -11,12 +11,13 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use unison::codec::{CodecError, Decodable, Encodable, ProtoCodec};
 use unison::network::{MessageType, UnisonChannel};
 use unison::proto::{MessageType as ProtoMsgType, ProtocolMessage, ProtocolMessageView};
 use unison::sync::{
-    CONTROL_CHANNEL, ConnectedSlave, FEED_CHANNEL, JOIN, JoinError, JoinReply, JoinRequest,
-    NAMESPACE, Origin, PROTOCOL_NAME, Relay, SET, SetReply, SetRequest, Slave, SlotState,
-    SlotUpdate, Snapshot, SyncError, SyncServer,
+    CONTROL_CHANNEL, ConnectedSlave, FEED_CHANNEL, FeedAcceptor, JOIN, JoinError, JoinReply,
+    JoinRequest, NAMESPACE, Origin, PROTOCOL_NAME, Relay, SET, SetReply, SetRequest, Slave,
+    SlotState, SlotUpdate, Snapshot, SyncError, SyncServer, UPDATE,
 };
 
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -799,4 +800,150 @@ async fn quic_proto_sync_and_no_alloc_view_through_relay() {
 
     relay_server.shutdown().await;
     origin_server.shutdown().await;
+}
+
+/// payload を手で書いた byte 列のまま送り受けする
+#[derive(Debug)]
+struct Raw(Vec<u8>);
+
+impl Encodable<ProtoCodec> for Raw {
+    fn encode(&self) -> Result<Vec<u8>, CodecError> {
+        Ok(self.0.clone())
+    }
+}
+
+impl Decodable<ProtoCodec> for Raw {
+    fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        Ok(Self(bytes.to_vec()))
+    }
+}
+
+/// `Join` / `Set` は、request を読んだ codec と同じ codec で応える。
+/// protobuf の field 1 の tag `0x0A` は `'\n'` と同じ byte なので、空白付き JSON と取り違えないこと
+#[tokio::test]
+#[ignore = "Medium: 実 QUIC runtime が要る"]
+async fn replies_use_the_codec_of_the_request() {
+    let (origin, server) = start_origin(1).await;
+    let client = unison::ProtocolClient::insecure_localhost().unwrap();
+    let acceptor = FeedAcceptor::register(&client, FEED_CHANNEL).await;
+    within("つなぐ", client.connect(&server.local_addr().to_string()))
+        .await
+        .unwrap();
+    let channel = within(
+        "開く",
+        client.open_channel_with::<ProtoCodec>(CONTROL_CHANNEL),
+    )
+    .await
+    .unwrap();
+    let ask = async |method: &str, payload: &[u8]| -> Vec<u8> {
+        let reply: Raw = within("頼む", channel.request(method, &Raw(payload.to_vec())))
+            .await
+            .unwrap();
+        reply.0
+    };
+
+    // Join: 1 回目で入り、2 回目からは already_joined（どちらも形式は request に揃う）
+    for (request, json) in [
+        (&b""[..], false),
+        (b"\x08\x01", false), // 知らない field 付き protobuf
+        (b"{}", true),
+        (b" {}", true),
+        (b"\n{}", true),
+        (b" { }", true), // 知らない field だけの protobuf としても読める
+    ] {
+        let reply = ask(JOIN, request).await;
+        assert_eq!(reply[0] == b'{', json, "{request:?} -> {reply:?}");
+    }
+
+    // 開けておかないと、変動を書けなくなった配り手に外される
+    let _feed = acceptor.wait(PATIENCE).await.unwrap();
+
+    for slot in [
+        "s".repeat(123),
+        "{123456789".to_string(),
+        r#"{"slot":"x","value":null,"p":12}"#.to_string(),
+    ] {
+        let request =
+            Encodable::<ProtoCodec>::encode(&SetRequest::from_bytes(slot.clone(), &b""[..]))
+                .unwrap();
+        let reply = ask(SET, &request).await;
+        match <SetReply as Decodable<ProtoCodec>>::decode(&reply).unwrap() {
+            SetReply::Set(update) => assert_eq!(update, SlotUpdate::from_bytes(1, slot, 1, vec![])),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    let reply = ask(SET, br#"  {"slot":"j","value":7}"#).await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&reply).unwrap(),
+        json!({"life": 1, "slot": "j", "rev": 1, "value": 7})
+    );
+    assert_eq!(origin.get("j").unwrap().value(), json!(7));
+
+    let _ = client.disconnect().await;
+    server.shutdown().await;
+}
+
+/// feed の `Update` は、protobuf でも（先頭に空白のある）JSON でも読む
+#[tokio::test]
+#[ignore = "Medium: 実 QUIC runtime が要る"]
+async fn feed_accepts_proto_and_json_updates() {
+    let sent = [
+        Encodable::<ProtoCodec>::encode(&unison::sync::proto::SlotUpdateProto {
+            life: 10, // [0x08, 0x0A, ...]
+            slot: "p".into(),
+            rev: 1,
+            payload: vec![7; 114],
+            ..Default::default()
+        })
+        .unwrap(),
+        br#"{"life":10,"slot":"j","rev":1,"value":1}"#.to_vec(),
+        b"\n  {\"life\":10,\"slot\":\"j\",\"rev\":2,\"value\":2}".to_vec(),
+    ];
+    let server = Arc::new(unison::ProtocolServer::new());
+    server
+        .register_channel(CONTROL_CHANNEL, move |ctx, stream| {
+            let sent = sent.clone();
+            async move {
+                let channel = UnisonChannel::<ProtoCodec>::new(stream);
+                let join = channel.recv().await?;
+                let feed = ctx.open_server_stream(FEED_CHANNEL).await?;
+                let snapshot = Snapshot {
+                    life: 10,
+                    slots: BTreeMap::new(),
+                };
+                channel
+                    .send_response(join.id, JOIN, &JoinReply::Joined(snapshot))
+                    .await?;
+                for payload in sent {
+                    let event = unison::network::ProtocolMessage::new_encoded(
+                        0,
+                        UPDATE.to_string(),
+                        MessageType::Event,
+                        payload,
+                    );
+                    feed.send_frame(&event).await?;
+                }
+                let _ = channel.recv().await; // 相手が出ていくまで feed を開けておく
+                Ok(())
+            }
+        })
+        .await;
+    let handle = server.listener("[::1]:0").spawn().await.unwrap();
+
+    let mut slave = within("入る", ConnectedSlave::join(handle.local_addr()))
+        .await
+        .unwrap();
+    until(&mut slave, "最後の変動", |s| {
+        s.get("j").is_some_and(|j| j.rev == 2)
+    })
+    .await;
+    assert_eq!(
+        slave.get("p"),
+        Some(SlotState::from_bytes(1, vec![7u8; 114]))
+    );
+    assert_eq!(slave.get("j").unwrap().value(), json!(2));
+
+    slave.leave().await;
+    handle.shutdown().await.unwrap();
 }

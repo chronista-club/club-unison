@@ -48,16 +48,16 @@ export const MAX_DATA_CHUNK = 64 * 1024;
 
 /**
  * peer が同時に開いておける stream 数 (= 超過分は STOP + FIN で拒否)。
- * Unison raw QUIC の `max_concurrent_bidi_streams` (1000) と同じ。
+ * Unison raw QUIC の `max_concurrent_bidi_streams` (128) と同じ。
  */
-export const MAX_CONCURRENT_PEER_STREAMS = 1000;
+export const MAX_CONCURRENT_PEER_STREAMS = 128;
 
 /** stream 1 本あたりの未読受信バッファの上限 (= 超えたらその stream を reset) */
 export const STREAM_RECV_BUFFER_LIMIT = 16 * 1024 * 1024;
 
 /**
  * 接続全体の未読受信バッファの上限 (= 超えたら接続を閉じる、 Rust と同値)。
- * stream 上限だけだと、 1000 本 × 16 MiB まで溜められてしまう。
+ * stream 上限だけだと、 128 本 × 16 MiB まで溜められてしまう。
  */
 export const CONNECTION_RECV_BUFFER_LIMIT = 64 * 1024 * 1024;
 
