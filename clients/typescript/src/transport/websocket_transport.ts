@@ -26,6 +26,7 @@ import {
 	MAX_DATA_CHUNK,
 	MUX_TAG,
 	MuxProtocolError,
+	RECV_CHUNK_OVERHEAD,
 	STREAM_RECV_BUFFER_LIMIT,
 	WEBSOCKET_SUBPROTOCOL,
 	decodeMuxFrame,
@@ -89,7 +90,10 @@ class MuxStream {
 	 * reader が読みに来た分だけ渡す。 こうすると未読 byte 数を正確に数えられ、
 	 * stream / 接続の上限と、 読んだ分の予算の返却が byte 単位で合う。
 	 */
-	readonly #pending: Uint8Array[] = [];
+	#pending: Uint8Array[] = [];
+	/** `#pending` の先頭位置 (= shift の O(n) を避ける index cursor) */
+	#pendingHead = 0;
+	/** 未読として計上中の量 (= payload + chunk ごとの `RECV_CHUNK_OVERHEAD`) */
 	#pendingBytes = 0;
 	/** reader が読みに来ていて、 まだ渡せていない */
 	#pullWaiting = false;
@@ -203,7 +207,8 @@ class MuxStream {
 
 	onData(payload: Uint8Array): void {
 		if (this.#recvDone || payload.byteLength === 0) return;
-		if (this.#pendingBytes + payload.byteLength > STREAM_RECV_BUFFER_LIMIT) {
+		const charge = payload.byteLength + RECV_CHUNK_OVERHEAD;
+		if (this.#pendingBytes + charge > STREAM_RECV_BUFFER_LIMIT) {
 			// 読まれないまま上限を超えた: この stream だけを reset する
 			this.#recvDone = true;
 			this.#discardPending();
@@ -217,9 +222,9 @@ class MuxStream {
 			return;
 		}
 		this.#pending.push(payload);
-		this.#pendingBytes += payload.byteLength;
+		this.#pendingBytes += charge;
 		// 接続上限を超えたらここで throw → 受信処理が接続ごと閉じる
-		this.#host.accountReceived(payload.byteLength);
+		this.#host.accountReceived(charge);
 		this.#deliver();
 	}
 
@@ -234,11 +239,19 @@ class MuxStream {
 	/** reader が待っていれば、 未読の先頭 1 件 (無ければ FIN 後の EOF) を渡す */
 	#deliver(): void {
 		if (!this.#pullWaiting) return;
-		const chunk = this.#pending.shift();
+		const chunk = this.#pending[this.#pendingHead];
 		if (chunk !== undefined) {
+			this.#pending[this.#pendingHead] = undefined as unknown as Uint8Array;
+			this.#pendingHead++;
+			// 取り出し済みが半分を超えたら詰め直す (= 償却 O(1))
+			if (this.#pendingHead * 2 >= this.#pending.length) {
+				this.#pending = this.#pending.slice(this.#pendingHead);
+				this.#pendingHead = 0;
+			}
+			const charge = chunk.byteLength + RECV_CHUNK_OVERHEAD;
 			this.#pullWaiting = false;
-			this.#pendingBytes -= chunk.byteLength;
-			this.#host.accountReceived(-chunk.byteLength);
+			this.#pendingBytes -= charge;
+			this.#host.accountReceived(-charge);
 			this.#controller.enqueue(chunk);
 			return;
 		}
@@ -251,7 +264,8 @@ class MuxStream {
 	/** 未読を捨て、 接続全体の予算へ返す */
 	#discardPending(): void {
 		if (this.#pendingBytes > 0) this.#host.accountReceived(-this.#pendingBytes);
-		this.#pending.length = 0;
+		this.#pending = [];
+		this.#pendingHead = 0;
 		this.#pendingBytes = 0;
 	}
 

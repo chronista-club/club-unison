@@ -105,10 +105,17 @@ WebSocket (= TCP 1 本) には stream 単位の flow control が無い。 方針
 | `MAX_DATAGRAM_SIZE` | 64 KiB | 送信は `Err`、 受信は破棄 |
 | `MAX_CONCURRENT_PEER_STREAMS` | 128 | その `STREAM_OPEN` に `STREAM_STOP` + `STREAM_FIN` を返して拒否 (= 相手の write は失敗・read は EOF、 接続は保つ)。 Unison raw QUIC の `max_concurrent_bidi_streams` と同値 |
 | `STREAM_RECV_BUFFER_LIMIT` | 16 MiB / stream | その stream だけ reset (= read がエラー、 相手へ `STREAM_STOP`) |
+| `RECV_CHUNK_OVERHEAD` | 256 byte / chunk | 未読の計上に chunk ごとに上乗せ (= 1 byte の DATA の洪水で、 chunk の管理領域ぶん実メモリが計上を何十倍も超えないように)。 stream 上限・接続上限の両方に効く |
 | `CONNECTION_RECV_BUFFER_LIMIT` (接続全体の未読受信、 Rust・TS) | 64 MiB | 接続を閉じる (= stream 上限だけでは 128 本 × 16 MiB (2 GiB) まで溜められるため) |
 | 送信キュー (Rust) | 1 MiB | write が待つ (= backpressure)。 datagram は捨てる |
 | 未送出の制御 frame (Rust、 `OPEN` / `FIN` / `STOP`) | 65536 件 | 接続を閉じる (= peer が受信を止めたまま `OPEN` → `FIN` を繰り返す攻撃で応答が溜まり続けない) |
 | `bufferedAmount` (TS) | 1 MiB | write が待つ / datagram は捨てる |
+
+受信した DATA / datagram は **自前の確保領域へ copy してから** 未読に積む (Rust)。
+tungstenite の Binary メッセージは受信バッファからの切り出しで、 そのまま積むと
+1 byte の chunk が直前の大きな frame (最大 1 MiB) の確保領域を生かし続け、
+計上 (= 長さ + `RECV_CHUNK_OVERHEAD`) を大きく超えるメモリを pin できてしまうため。
+TS はメッセージごとに独立した `ArrayBuffer` を受け取るので copy は不要。
 
 読まない stream を blocking で待つ (= TCP の backpressure をそのまま掛ける) 案は
 採らなかった。 1 本の handler が読まないだけで同じ接続の全 stream が止まり、
