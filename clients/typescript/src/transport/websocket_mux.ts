@@ -56,6 +56,13 @@ export const MAX_CONCURRENT_PEER_STREAMS = 128;
 export const STREAM_RECV_BUFFER_LIMIT = 16 * 1024 * 1024;
 
 /**
+ * 受信 chunk 1 件ごとに上乗せして計上する管理コスト (byte、 Rust と同値)。
+ * payload だけを数えると、 1 byte の DATA の洪水で chunk ごとの object /
+ * ArrayBuffer 分だけ実メモリが計上を大きく超える。
+ */
+export const RECV_CHUNK_OVERHEAD = 256;
+
+/**
  * 接続全体の未読受信バッファの上限 (= 超えたら接続を閉じる、 Rust と同値)。
  * stream 上限だけだと、 128 本 × 16 MiB まで溜められてしまう。
  */

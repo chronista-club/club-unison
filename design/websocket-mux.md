@@ -105,6 +105,7 @@ WebSocket (= TCP 1 本) には stream 単位の flow control が無い。 方針
 | `MAX_DATAGRAM_SIZE` | 64 KiB | 送信は `Err`、 受信は破棄 |
 | `MAX_CONCURRENT_PEER_STREAMS` | 128 | その `STREAM_OPEN` に `STREAM_STOP` + `STREAM_FIN` を返して拒否 (= 相手の write は失敗・read は EOF、 接続は保つ)。 Unison raw QUIC の `max_concurrent_bidi_streams` と同値 |
 | `STREAM_RECV_BUFFER_LIMIT` | 16 MiB / stream | その stream だけ reset (= read がエラー、 相手へ `STREAM_STOP`) |
+| `RECV_CHUNK_OVERHEAD` | 256 byte / chunk | 未読の計上に chunk ごとに上乗せ (= 1 byte の DATA の洪水で、 chunk の管理領域ぶん実メモリが計上を何十倍も超えないように)。 stream 上限・接続上限の両方に効く |
 | `CONNECTION_RECV_BUFFER_LIMIT` (接続全体の未読受信、 Rust・TS) | 64 MiB | 接続を閉じる (= stream 上限だけでは 128 本 × 16 MiB (2 GiB) まで溜められるため) |
 | 送信キュー (Rust) | 1 MiB | write が待つ (= backpressure)。 datagram は捨てる |
 | 未送出の制御 frame (Rust、 `OPEN` / `FIN` / `STOP`) | 65536 件 | 接続を閉じる (= peer が受信を止めたまま `OPEN` → `FIN` を繰り返す攻撃で応答が溜まり続けない) |

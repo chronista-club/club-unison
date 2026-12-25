@@ -23,7 +23,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use unison::network::UnisonConn;
 use unison::network::websocket::{
     MAX_CONCURRENT_PEER_STREAMS, MAX_DATAGRAM_SIZE, MAX_MUX_FRAME_SIZE, MuxRole,
-    STREAM_RECV_BUFFER_LIMIT, WebSocketMuxConn,
+    RECV_CHUNK_OVERHEAD, STREAM_RECV_BUFFER_LIMIT, WebSocketMuxConn,
 };
 
 const TAG_OPEN: u8 = 0x01;
@@ -711,4 +711,20 @@ async fn concurrent_receive_and_read_do_not_underflow_accounting() {
     }
     peer.send(frame(TAG_FIN, 0, &[]));
     assert_eq!(within(reader).await.unwrap(), FRAMES);
+}
+
+/// 1 byte の DATA を大量に送られても、 chunk ごとの管理コストを計上するので
+/// 実メモリが payload 合計を大きく超える前に stream が reset される。
+#[tokio::test]
+async fn many_tiny_frames_are_charged_per_chunk_overhead() {
+    let (conn, mut peer) = raw_peer(MuxRole::Server);
+    peer.send(frame(TAG_OPEN, 0, &[]));
+    let (_send, _recv) = within(conn.accept_bi()).await.unwrap();
+
+    // payload だけなら上限の 1/257 にしかならない数
+    let frames = STREAM_RECV_BUFFER_LIMIT / (1 + RECV_CHUNK_OVERHEAD) + 1;
+    for _ in 0..frames {
+        peer.send(frame(TAG_DATA, 0, b"x"));
+    }
+    assert_eq!(peer.next().await.unwrap(), frame(TAG_STOP, 0, &[]));
 }

@@ -22,6 +22,7 @@ import {
 	MAX_DATA_CHUNK,
 	MUX_TAG,
 	CONNECTION_RECV_BUFFER_LIMIT,
+	RECV_CHUNK_OVERHEAD,
 	STREAM_RECV_BUFFER_LIMIT,
 	WEBSOCKET_SUBPROTOCOL,
 	decodeMuxFrame,
@@ -566,5 +567,17 @@ describe("connection-wide receive cap", () => {
 		ws.deliver(encodeStreamFrame(MUX_TAG.FIN, 1));
 		const stream = (await conn.acceptBidiStream()) as BidiStream;
 		expect(await readAll(stream)).toEqual(new Uint8Array([1, 2]));
+	});
+});
+
+describe("per-chunk overhead", () => {
+	it("1 byte の DATA を大量に送られても chunk ごとの管理コストで stream 上限に達する", async () => {
+		const { conn, ws } = await open();
+		ws.deliver(encodeStreamFrame(MUX_TAG.OPEN, 1));
+		await conn.acceptBidiStream();
+		const frames = Math.floor(STREAM_RECV_BUFFER_LIMIT / (1 + RECV_CHUNK_OVERHEAD)) + 1;
+		const tiny = encodeStreamFrame(MUX_TAG.DATA, 1, new Uint8Array([1]));
+		for (let i = 0; i < frames; i++) ws.deliver(tiny);
+		expect(ws.frames().at(-1)).toEqual({ type: "stop", streamId: 1 });
 	});
 });
