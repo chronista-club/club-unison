@@ -111,6 +111,14 @@ pub const MAX_CONCURRENT_PEER_STREAMS: usize = 1000;
 /// Unison の 1 frame 上限 (8 MiB) を 2 本分収められる大きさにしている。
 pub const STREAM_RECV_BUFFER_LIMIT: usize = 16 * 1024 * 1024;
 
+/// 受信 chunk 1 件ごとに上乗せして計上する管理コスト (byte)。
+///
+/// 未読の計上が payload の byte 数だけだと、 1 byte の `STREAM_DATA` を大量に
+/// 送られたとき、 chunk ごとの管理領域 (= `Bytes` と受信メッセージの確保) で
+/// 実メモリが計上の何十倍にも膨らむ。 1 chunk ごとにこの分を足して、
+/// stream / 接続の両上限に効かせる。
+pub const RECV_CHUNK_OVERHEAD: usize = 256;
+
 /// 接続全体の未読受信バッファの上限 (byte)。 超えたら接続を閉じる。
 const CONNECTION_RECV_BUFFER_LIMIT: usize = 64 * 1024 * 1024;
 
@@ -584,7 +592,8 @@ impl Core {
         if payload.is_empty() {
             return Ok(());
         }
-        let len = payload.len();
+        // 未読として計上する量 = payload + chunk の管理コスト
+        let len = payload.len() + RECV_CHUNK_OVERHEAD;
 
         let overflow = {
             let mut r = lock(&recv);
@@ -849,6 +858,8 @@ impl AsyncRead for MuxRecv {
         let this = self.get_mut();
         let mut r = lock(&this.state);
         let mut copied = 0;
+        // 予算へ返す量 = 読んだ byte + 取り出し切った chunk の管理コスト
+        let mut released = 0;
         while buf.remaining() > 0 {
             let Some(front) = r.buf.front_mut() else {
                 break;
@@ -856,15 +867,17 @@ impl AsyncRead for MuxRecv {
             let n = front.len().min(buf.remaining());
             buf.put_slice(&front[..n]);
             front.advance(n);
+            released += n;
             if front.is_empty() {
                 r.buf.pop_front();
+                released += RECV_CHUNK_OVERHEAD;
             }
             copied += n;
         }
         if copied > 0 {
-            r.buffered -= copied;
+            r.buffered -= released;
             drop(r);
-            this.core.recv_total.fetch_sub(copied, Ordering::AcqRel);
+            this.core.recv_total.fetch_sub(released, Ordering::AcqRel);
             return Poll::Ready(Ok(()));
         }
         if let Some(failure) = r.failure {
