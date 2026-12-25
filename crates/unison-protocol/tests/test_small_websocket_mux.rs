@@ -728,3 +728,34 @@ async fn many_tiny_frames_are_charged_per_chunk_overhead() {
     }
     assert_eq!(peer.next().await.unwrap(), frame(TAG_STOP, 0, &[]));
 }
+
+/// 受信 frame が大きな受信バッファの一部 (= tungstenite の `split_to`) でも、
+/// キューに積む DATA / datagram は元の確保領域を握らない (= 1 byte の chunk が
+/// 1 MiB のバッファを生かし続けて、 計上より大きなメモリを pin しない)。
+#[tokio::test]
+async fn queued_payloads_do_not_pin_the_receive_buffer() {
+    let (conn, peer) = raw_peer(MuxRole::Server);
+    peer.send(frame(TAG_OPEN, 0, &[]));
+    peer.send(frame(TAG_OPEN, 2, &[]));
+    let (_send0, _recv0) = within(conn.accept_bi()).await.unwrap();
+    let (_send2, mut recv2) = within(conn.accept_bi()).await.unwrap();
+
+    // 1 MiB 弱の「受信バッファ」の先頭に、 1 byte の DATA frame と datagram を置き、
+    // そのスライスを送る。 どちらも読まずにキューへ残す。
+    let mut big = vec![0u8; MAX_MUX_FRAME_SIZE - 1];
+    big[..6].copy_from_slice(&frame(TAG_DATA, 0, b"x"));
+    big[6..8].copy_from_slice(&[TAG_DATAGRAM, b'y']);
+    let big = Bytes::from(big);
+    peer.send(big.slice(0..6));
+    peer.send(big.slice(6..8));
+
+    // barrier: 後から送った stream 2 の DATA が読めた = その前の frame も処理済み。
+    peer.send(frame(TAG_DATA, 2, b"barrier"));
+    let mut buf = [0u8; 7];
+    within(recv2.read_exact(&mut buf)).await.unwrap();
+
+    assert!(
+        big.is_unique(),
+        "キューに積んだ payload が受信バッファの確保領域を共有している"
+    );
+}

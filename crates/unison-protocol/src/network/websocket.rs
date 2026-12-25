@@ -608,7 +608,11 @@ impl Core {
                 // wrap する (= debug build では加算で overflow panic)。
                 let total = self.recv_total.fetch_add(len, Ordering::AcqRel) + len;
                 r.buffered += len;
-                r.buf.push_back(payload);
+                // 受信メッセージは大きな受信バッファの一部 (= tungstenite の
+                // `split_to`) であり得る。 そのまま積むと 1 byte の chunk が最大
+                // 1 MiB の確保領域を生かし続け、 計上 (= 長さ + 管理コスト) を
+                // 大きく超えるメモリを pin するので、 自前の確保領域へ移す。
+                r.buf.push_back(Bytes::copy_from_slice(&payload));
                 r.wake();
                 if total > CONNECTION_RECV_BUFFER_LIMIT {
                     return Err(format!(
@@ -682,7 +686,8 @@ impl Core {
         let st = lock(&self.state);
         if let Some(tx) = &st.datagram_tx {
             // unreliable: 受け手が詰まっていれば捨てる。
-            let _ = tx.try_send(payload);
+            // DATA と同じく受信バッファを pin しないよう自前の確保領域へ移す。
+            let _ = tx.try_send(Bytes::copy_from_slice(&payload));
         }
     }
 

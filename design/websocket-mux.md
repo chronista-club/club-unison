@@ -111,6 +111,12 @@ WebSocket (= TCP 1 本) には stream 単位の flow control が無い。 方針
 | 未送出の制御 frame (Rust、 `OPEN` / `FIN` / `STOP`) | 65536 件 | 接続を閉じる (= peer が受信を止めたまま `OPEN` → `FIN` を繰り返す攻撃で応答が溜まり続けない) |
 | `bufferedAmount` (TS) | 1 MiB | write が待つ / datagram は捨てる |
 
+受信した DATA / datagram は **自前の確保領域へ copy してから** 未読に積む (Rust)。
+tungstenite の Binary メッセージは受信バッファからの切り出しで、 そのまま積むと
+1 byte の chunk が直前の大きな frame (最大 1 MiB) の確保領域を生かし続け、
+計上 (= 長さ + `RECV_CHUNK_OVERHEAD`) を大きく超えるメモリを pin できてしまうため。
+TS はメッセージごとに独立した `ArrayBuffer` を受け取るので copy は不要。
+
 読まない stream を blocking で待つ (= TCP の backpressure をそのまま掛ける) 案は
 採らなかった。 1 本の handler が読まないだけで同じ接続の全 stream が止まり、
 stream 間で待ち合う handler があると deadlock する。 reset は「その stream の
