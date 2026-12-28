@@ -6,6 +6,10 @@
 このプロジェクトは [セマンティックバージョニング](https://semver.org/lang/ja/) に準拠しています。
 ## [Unreleased]
 
+### Security
+
+- 認証前の peer が、最大 8 MiB を宣言する 5 byte のヘッダだけで、その分のメモリを server に確保させて保持できたのを修正（raw QUIC / WebTransport / WebSocket 共通）。受信 buffer は届いた量に応じて伸ばし、client が開いた stream は最初の frame が 10 秒以内に揃わなければ捨てる。開設後の channel に期限は無い。
+
 ### Added
 
 - **WebSocket Mux トランスポート** — WebTransport を持たないブラウザ（iOS Safari 等）や UDP を遮断する network でも Unison 1 本で双方向通信できるよう、1 本の WebSocket に双方向 stream と datagram を多重化する経路を追加（wire 仕様と上限は `design/websocket-mux.md`、subprotocol `unison-mux.v1`）。

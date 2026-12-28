@@ -79,6 +79,7 @@ Testing Trophy の最下層（Static Analysis）は Rust コンパイラが自�
 | `test_medium_datagram_echo.rs` | datagram channel の echo / demux / broadcast（[datagram-channel.md](./datagram-channel.md)） |
 | `test_medium_discovery_channel.rs` | `unison.discovery` |
 | `test_medium_dynamic_schema.rs` | `DynamicProtocol` + `SchemaRegistry` |
+| `test_medium_first_frame.rs` | 最初の frame の期限と payload の境界長（raw QUIC / WebTransport / WebSocket の 3 経路） |
 | `test_medium_ip_dualstack.rs` | IPv4 / IPv6 の疎通 |
 | `test_medium_mesh_trust.rs` | mesh CA trust の SAN 名前検証 |
 | `test_medium_quic_lifecycle.rs` | bind / connect / identity / request / shutdown |

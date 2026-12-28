@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{Mutex, RwLock, oneshot};
 use tracing::{debug, error, info, warn};
 
@@ -17,6 +18,12 @@ use super::frame::{FRAME_TYPE_PROTOCOL, read_typed_frame, write_channel_ack, wri
 use super::stream::UnisonStream;
 use super::{NetworkError, ProtocolMessage, context::ConnectionContext, server::ProtocolServer};
 use crate::packet::UnisonPacket;
+
+/// client が開いた stream の **最初の frame** (= channel 宣言) が揃うまでの期限。
+///
+/// 認証前の peer が frame を途中まで送って黙ると、 task と stream が接続の続くかぎり
+/// 残ってしまうため。 開設後の channel には掛からない (= 無通信のまま長く開いていてよい)。
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// client 側 server-initiated channel handler。
 ///
@@ -234,7 +241,7 @@ async fn send_identity(
 /// `accept_bi` の Err で接続終了とみなし、 Disconnected を発火して抜ける。
 /// 受け付けた 1 本の stream を処理する。
 ///
-/// 先頭 frame を読み、 `__channel:<name>` なら登録済み handler へ繋ぎ、
+/// 先頭 frame を [`FIRST_FRAME_TIMEOUT`] 以内に読み、 `__channel:<name>` なら登録済み handler へ繋ぎ、
 /// 未登録なら nack を返して畳む。 handler は stream を持ったまま長く生き続けることが
 /// あるので、 この関数は caller 側で 1 stream = 1 task として spawn される。
 ///
@@ -245,8 +252,19 @@ async fn handle_incoming_stream(
     send_stream: super::conn::BoxUnisonSend,
     mut recv_stream: super::conn::BoxUnisonRecv,
 ) {
-    // typed frame で読み取り（type tag 付き）
-    let request_result = match read_typed_frame(&mut recv_stream).await {
+    // typed frame で読み取り（type tag 付き）。 期限はこの 1 本にだけ掛ける
+    let first_frame =
+        match tokio::time::timeout(FIRST_FRAME_TIMEOUT, read_typed_frame(&mut recv_stream)).await {
+            Ok(result) => result,
+            Err(_) => {
+                warn!(
+                    "First frame not completed within {:?}, dropping stream",
+                    FIRST_FRAME_TIMEOUT
+                );
+                return;
+            }
+        };
+    let request_result = match first_frame {
         Ok((FRAME_TYPE_PROTOCOL, frame_bytes)) => UnisonPacket::from_bytes(&frame_bytes)
             .and_then(|frame| ProtocolMessage::from_frame(&frame)),
         Ok((frame_type, _)) => {
@@ -411,7 +429,6 @@ pub(crate) async fn handle_connection(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
 
     /// 接続が終わったら datagram channel handler の task も止まること。
     ///
@@ -459,5 +476,162 @@ mod tests {
             later, after_close,
             "接続終了後も datagram handler task が回り続けている (task leak)"
         );
+    }
+
+    /// in-memory の片側 stream (= `BoxUnisonSend` / `BoxUnisonRecv` に詰める用)。
+    struct Half(tokio::io::DuplexStream);
+
+    impl tokio::io::AsyncWrite for Half {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
+    impl tokio::io::AsyncRead for Half {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+
+    impl super::super::conn::UnisonSend for Half {
+        fn finish(
+            &mut self,
+        ) -> Pin<Box<dyn Future<Output = Result<(), NetworkError>> + Send + '_>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    impl super::super::conn::UnisonRecv for Half {
+        fn stop(&mut self) -> Result<(), NetworkError> {
+            Ok(())
+        }
+    }
+
+    /// `handle_incoming_stream` を起動し、 (peer の送信側, peer の受信側, task) を返す。
+    fn spawn_incoming(
+        server: Arc<ProtocolServer>,
+    ) -> (
+        tokio::io::DuplexStream,
+        tokio::io::DuplexStream,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (peer_send, server_recv) = tokio::io::duplex(64 * 1024);
+        let (server_send, peer_recv) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(handle_incoming_stream(
+            server,
+            Arc::new(ConnectionContext::new()),
+            Box::new(Half(server_send)),
+            Box::new(Half(server_recv)),
+        ));
+        (peer_send, peer_recv, task)
+    }
+
+    /// F-04: 8 MiB を宣言するヘッダ 5 bytes だけ送って黙る stream は、 期限で手放す。
+    #[tokio::test(start_paused = true)]
+    async fn stalled_first_frame_is_dropped_after_timeout() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut peer_send, mut peer_recv, task) = spawn_incoming(Arc::new(ProtocolServer::new()));
+        let started = tokio::time::Instant::now();
+        peer_send.write_all(&[0x00, 0x80, 0, 0, 0]).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(60), task)
+            .await
+            .expect("最初の frame を待ち続けている")
+            .unwrap();
+        assert_eq!(started.elapsed(), FIRST_FRAME_TIMEOUT);
+        // stream の両側が手放されている
+        assert_eq!(peer_recv.read(&mut [0u8; 1]).await.unwrap(), 0);
+        assert!(peer_send.write_all(b"x").await.is_err());
+    }
+
+    /// 期限は frame 全体に掛かる (= 少しずつ送り続けても延びない)。
+    #[tokio::test(start_paused = true)]
+    async fn trickled_first_frame_does_not_extend_timeout() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut peer_send, _peer_recv, task) = spawn_incoming(Arc::new(ProtocolServer::new()));
+        let started = tokio::time::Instant::now();
+        let trickle = tokio::spawn(async move {
+            peer_send.write_all(&[0x00, 0x80, 0, 0, 0]).await.unwrap();
+            while peer_send.write_all(b"x").await.is_ok() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(60), task)
+            .await
+            .expect("1 byte ずつ送る stream を待ち続けている")
+            .unwrap();
+        assert_eq!(started.elapsed(), FIRST_FRAME_TIMEOUT);
+        trickle.await.unwrap();
+    }
+
+    /// 期限が掛かるのは最初の frame だけ。 開設済み channel は無通信でも切れない。
+    #[tokio::test(start_paused = true)]
+    async fn opened_channel_outlives_first_frame_timeout() {
+        use super::super::MessageType;
+        use super::super::frame::FRAME_TYPE_RAW;
+
+        let server = Arc::new(ProtocolServer::new());
+        server
+            .register_channel("echo", |_ctx, stream| async move {
+                while let Ok(super::super::stream::TypedFrame::Raw(data)) =
+                    stream.recv_typed_frame().await
+                {
+                    stream.send_raw_frame(&data).await?;
+                }
+                Ok(())
+            })
+            .await;
+        let (mut peer_send, mut peer_recv, task) = spawn_incoming(server);
+
+        // 期限の直前に届いた open も受け付ける
+        tokio::time::sleep(FIRST_FRAME_TIMEOUT - Duration::from_millis(1)).await;
+        let open = ProtocolMessage::new_with_json(
+            1,
+            "__channel:echo".to_string(),
+            MessageType::Request,
+            serde_json::json!({}),
+        )
+        .unwrap()
+        .into_frame()
+        .unwrap()
+        .to_bytes();
+        write_typed_frame(&mut peer_send, FRAME_TYPE_PROTOCOL, &open)
+            .await
+            .unwrap();
+        let (tag, _ack) = read_typed_frame(&mut peer_recv).await.unwrap();
+        assert_eq!(tag, FRAME_TYPE_PROTOCOL);
+
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        write_typed_frame(&mut peer_send, FRAME_TYPE_RAW, b"still here")
+            .await
+            .unwrap();
+        let (_, echoed) = read_typed_frame(&mut peer_recv).await.unwrap();
+        assert_eq!(&echoed[..], b"still here");
+
+        drop(peer_send);
+        task.await.unwrap();
     }
 }
