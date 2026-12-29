@@ -13,6 +13,9 @@ use super::ProtocolMessage;
 /// Maximum message size for QUIC streams (8MB)
 const MAX_MESSAGE_SIZE: usize = 8 * 1024 * 1024;
 
+/// payload が届く前に確保する buffer の上限 (8 KiB)
+const INITIAL_PAYLOAD_CAPACITY: usize = 8 * 1024;
+
 /// フレームタイプタグ
 pub const FRAME_TYPE_PROTOCOL: u8 = 0x00;
 pub const FRAME_TYPE_RAW: u8 = 0x01;
@@ -59,10 +62,21 @@ pub async fn read_typed_frame<R: AsyncRead + Unpin + ?Sized>(
 
     // payload を読む
     let payload_len = total_len - 1;
-    let mut data = vec![0u8; payload_len];
-    recv.read_exact(&mut data)
+    // length は peer の自己申告なので、 その分を先に確保しない。 届いた量に応じて伸ばす
+    // (= 5 bytes のヘッダだけで 8 MiB を確保させられない)。
+    let mut data = Vec::with_capacity(payload_len.min(INITIAL_PAYLOAD_CAPACITY));
+    let read_len = recv
+        .take(payload_len as u64)
+        .read_to_end(&mut data)
         .await
         .context("Failed to read frame payload")?;
+    if read_len != payload_len {
+        return Err(anyhow::anyhow!(
+            "Failed to read frame payload: unexpected EOF ({} of {} bytes)",
+            read_len,
+            payload_len
+        ));
+    }
     Ok((frame_type, bytes::Bytes::from(data)))
 }
 
@@ -160,5 +174,134 @@ mod tests {
         let (tag, got) = read_typed_frame(&mut cursor).await.unwrap();
         assert_eq!(tag, FRAME_TYPE_RAW);
         assert_eq!(&got[..], payload);
+    }
+
+    /// 用意した bytes を渡し切ったら `pending` (= 続きを送らない peer) か EOF になる reader。
+    /// 1 回の read で差し出された buffer の最大長を記録する (= 確保量の観測点)。
+    struct ProbeReader {
+        data: std::io::Cursor<Vec<u8>>,
+        stall_at_end: bool,
+        max_offered: usize,
+    }
+
+    impl ProbeReader {
+        /// `total_len` を宣言し、 payload は `arrived` bytes だけ届ける。
+        fn new(total_len: usize, arrived: usize, stall_at_end: bool) -> Self {
+            let mut data = (total_len as u32).to_be_bytes().to_vec();
+            data.push(FRAME_TYPE_PROTOCOL);
+            data.resize(5 + arrived, 0xAB);
+            Self {
+                data: std::io::Cursor::new(data),
+                stall_at_end,
+                max_offered: 0,
+            }
+        }
+    }
+
+    impl AsyncRead for ProbeReader {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.max_offered = self.max_offered.max(buf.remaining());
+            let at_end = self.data.position() == self.data.get_ref().len() as u64;
+            if at_end && self.stall_at_end {
+                return std::task::Poll::Pending;
+            }
+            std::pin::Pin::new(&mut self.data).poll_read(cx, buf)
+        }
+    }
+
+    /// F-04: 8 MiB を宣言するヘッダだけを送って黙る peer に、 8 MiB を確保しない。
+    #[tokio::test(start_paused = true)]
+    async fn declared_length_alone_does_not_allocate() {
+        let mut reader = ProbeReader::new(MAX_MESSAGE_SIZE, 0, true);
+        let waited = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            read_typed_frame(&mut reader),
+        )
+        .await;
+        assert!(waited.is_err(), "payload が来ないうちは待ち続けるべき");
+        assert!(
+            reader.max_offered <= INITIAL_PAYLOAD_CAPACITY,
+            "ヘッダだけで {} bytes の buffer を用意した",
+            reader.max_offered
+        );
+    }
+
+    /// buffer の伸びは届いた量に見合う (= 100 KiB 届いただけで 8 MiB にならない)。
+    #[tokio::test]
+    async fn buffer_grows_with_arrived_bytes() {
+        let arrived = 100 * 1024;
+        let mut reader = ProbeReader::new(MAX_MESSAGE_SIZE, arrived, false);
+        read_typed_frame(&mut reader)
+            .await
+            .expect_err("途中で終わった");
+        assert!(
+            reader.max_offered <= 2 * arrived,
+            "{arrived} bytes の到着に対し {} bytes の buffer を用意した",
+            reader.max_offered
+        );
+    }
+
+    /// 宣言より短く終わった frame は、 どこで切れても Err (= 短い payload を返さない)。
+    #[tokio::test]
+    async fn truncated_payload_is_an_error() {
+        for (total_len, arrived) in [(2, 0), (101, 99), (MAX_MESSAGE_SIZE, 0), (20_000, 8 * 1024)] {
+            let mut reader = ProbeReader::new(total_len, arrived, false);
+            let err = read_typed_frame(&mut reader)
+                .await
+                .expect_err("途中 EOF は Err であるべき");
+            assert!(
+                format!("{err:#}").contains("Failed to read frame payload"),
+                "{err:#}"
+            );
+        }
+    }
+
+    /// 境界長の往復。 後続 frame を食い込まず、 frame が揃えば EOF を待たずに返る
+    /// (= 開いたままの stream で止まらない)。
+    #[tokio::test]
+    async fn boundary_payloads_round_trip_on_an_open_stream() {
+        for len in [
+            0,
+            1,
+            31,
+            8 * 1024 - 1,
+            8 * 1024,
+            8 * 1024 + 1,
+            MAX_MESSAGE_SIZE - 1,
+        ] {
+            let payload: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let mut data = Vec::new();
+            write_typed_frame(&mut data, FRAME_TYPE_RAW, &payload)
+                .await
+                .unwrap();
+            write_typed_frame(&mut data, FRAME_TYPE_PROTOCOL, b"next")
+                .await
+                .unwrap();
+            let mut reader = ProbeReader {
+                data: std::io::Cursor::new(data),
+                stall_at_end: true,
+                max_offered: 0,
+            };
+            let (tag, got) = read_typed_frame(&mut reader).await.unwrap();
+            assert_eq!(tag, FRAME_TYPE_RAW);
+            assert!(got == payload, "len = {len} で payload が変わった");
+            let (tag, got) = read_typed_frame(&mut reader).await.unwrap();
+            assert_eq!((tag, &got[..]), (FRAME_TYPE_PROTOCOL, &b"next"[..]));
+        }
+    }
+
+    /// 長さ 0 と上限超の宣言は、 payload を読む前に断る。
+    #[tokio::test]
+    async fn invalid_declared_lengths_are_rejected() {
+        for total_len in [0, MAX_MESSAGE_SIZE + 1, u32::MAX as usize] {
+            let mut reader = ProbeReader::new(total_len, 0, true);
+            read_typed_frame(&mut reader)
+                .await
+                .expect_err("不正な長さは Err であるべき");
+        }
     }
 }

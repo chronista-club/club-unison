@@ -236,7 +236,7 @@ raw QUIC（`QuicServer`）と WebTransport（`WebTransportServer`）の両 ingre
 flowchart TD
     A[accept_bi] --> B[read_typed_frame]
     B -->|"tag 0x00 (PROTOCOL)"| C[UnisonPacket::from_bytes]
-    B -->|それ以外の tag / 読み取り失敗| X[log を出して捨てる]
+    B -->|それ以外の tag / 読み取り失敗 / 10 秒で揃わない| X[log を出して捨てる]
     C --> D[ProtocolMessage::from_frame]
     D --> E{method}
     E -->|"__channel:{name}"| F{get_channel_handler}
@@ -246,6 +246,10 @@ flowchart TD
     I --> J["handler(ctx, stream)"]
     F -->|未登録| N["write_channel_ack (nack) → finish"]
 ```
+
+最初の frame には期限がある（`dispatch.rs` の `FIRST_FRAME_TIMEOUT` = 10 秒、frame 全体で計る）。
+認証前の peer が frame を途中まで送って黙っても、task と stream を持ち続けさせないため。掛かるのは
+channel を宣言するこの 1 本だけで、開設後の channel は無通信のまま長く開いていてよい。
 
 client から見た open / ack の往復は [architecture.md](./architecture.md) §4.1 のシーケンス図を参照。
 handler は渡された `UnisonStream` を `UnisonChannel::new` で包んで使うか（built-in の
@@ -280,6 +284,7 @@ Length = 1 + N (= type tag と payload の合計)
 | `0x01` | `FRAME_TYPE_RAW` | raw bytes。packet を通らない（`UnisonChannel::send_raw` / `recv_raw`） |
 
 - **最大サイズ**: `MAX_MESSAGE_SIZE = 8 * 1024 * 1024`（8MB、type tag + payload）。読み書きの両側で検査する。read は Length が 0 または上限超なら Err、write は上限超なら何も書かずに Err（= `as u32` の切り詰めで Length と実データがずれるのを防ぐ）
+- **受信 buffer**: Length は peer の自己申告なので、その分を先に確保しない。最大 8 KiB から始めて、届いた量に応じて伸ばす。payload が Length より短く終わったら Err
 - 未知の type tag は `UnisonStream::recv_typed_frame` が `NetworkError::Protocol` にする
 - framing を喋らない peer 向けの `read_to_end` フォールバックは持たない。先頭 frame が読めなければその stream は捨てる
 
